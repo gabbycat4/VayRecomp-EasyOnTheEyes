@@ -19,7 +19,7 @@ The probe is the one tools/vay_probe.sh builds (build/tools), with
 patches/segacdrecomp-probe.patch applied to the engine (step limit + Main vector states).
 """
 from __future__ import annotations
-import argparse, hashlib, json, os, shutil, subprocess, sys, time
+import argparse, hashlib, json, os, re, shutil, subprocess, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -197,9 +197,9 @@ def analyze(args) -> None:
 
 
 # ----------------------------------------------------------------------------------- generate
-ENGINE = ROOT / "SonicCDRecomp" / "external" / "segacdrecomp"
+ENGINE = ROOT / "external" / "segacdrecomp"
 GENESIS = ENGINE / "external" / "segagenesisrecomp"
-Z80_FRONTEND = ROOT / "SonicCDRecomp" / "external" / "z80-frontend"
+Z80_FRONTEND = ROOT / "external" / "z80-frontend"
 MODE_1M, RET = 4, 1
 EVERY_WORD = "every-word"
 
@@ -509,15 +509,28 @@ def quiet_build(cmd: list[str]) -> None:
         die(f"build failed: {' '.join(cmd)}")
 
 
+def stale_cache(build_dir: Path, source: Path) -> None:
+    """A build tree configured from the old engine location (SonicCDRecomp/...) is removed."""
+    cache = build_dir / "CMakeCache.txt"
+    if not cache.exists():
+        return
+    m = re.search(r"^CMAKE_HOME_DIRECTORY:INTERNAL=(.*)$", cache.read_text(errors="replace"), re.M)
+    if m and Path(m.group(1)).resolve() != source.resolve():
+        print(f"  {build_dir} was configured from {m.group(1)}: starting it fresh")
+        shutil.rmtree(build_dir)
+
+
 def tool_build(jobs: int) -> tuple[Path, Path]:
     gen = ["-G", "Ninja"] if shutil.which("ninja") else []
     tools = ROOT / "build" / "tools"
+    stale_cache(tools, ENGINE)
     if not (tools / "CMakeCache.txt").exists():
         subprocess.run(["cmake", "-S", str(ENGINE), "-B", str(tools), "-DCMAKE_BUILD_TYPE=Release",
                         "-DBUILD_TESTING=OFF", *gen], check=True)
     quiet_build(["cmake", "--build", str(tools), "--parallel", str(jobs), "--target",
                  "segacd_module_recompiler", "segacd_bios_floor_probe"])
     z80b = ROOT / "build" / "z80-frontend"
+    stale_cache(z80b, Z80_FRONTEND / "recompiler")
     if not (z80b / "CMakeCache.txt").exists():
         subprocess.run(["cmake", "-S", str(Z80_FRONTEND / "recompiler"), "-B", str(z80b), "-DCMAKE_BUILD_TYPE=Release",
                         f"-DRECOMP_SHARED_CORE_ROOT={GENESIS / 'external'}", *gen], check=True)
@@ -698,7 +711,7 @@ def build(args) -> None:
     gen = ["-G", "Ninja"] if shutil.which("ninja") and not (out / "CMakeCache.txt").exists() else []
     ipo = "AUTO" if args.release else "OFF"   # link-time optimization only for release builds
     subprocess.run(["cmake", "-S", str(ROOT), "-B", str(out), "-C", str(cache), "-DCMAKE_BUILD_TYPE=Release",
-                    f"-DGENESIS_NATIVE_IPO={ipo}", "-Wno-dev", *gen], check=True)
+                    f"-DGENESIS_NATIVE_IPO={ipo}", f"-DSEGACD_ENGINE_ROOT={ENGINE}", "-Wno-dev", *gen], check=True)
     subprocess.run(["cmake", "--build", str(out), "--parallel", str(args.jobs), "--target", "VayRecomp"], check=True)
     exe = next((p for p in out.rglob("VayRecomp") if p.is_file() and os.access(p, os.X_OK)), None)
     if not exe:

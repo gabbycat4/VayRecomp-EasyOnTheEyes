@@ -1,10 +1,10 @@
 cmake_minimum_required(VERSION 3.21)
 project(VayRecomp VERSION 0.0.1 LANGUAGES C CXX)
 
-# Shared Sega CD engine. For now this is SonicCDRecomp's pinned copy (with
-# patches/segacdrecomp-probe.patch); it becomes VayRecomp's own
-# submodule before the first release.
-set(SEGACD_ENGINE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/SonicCDRecomp/external/segacdrecomp"
+# Shared Sega CD engine: git submodule external/segacdrecomp (mstan/segacdrecomp,
+# pinned; tools/vay_engine_setup.sh). patches/segacdrecomp-probe.patch is applied in
+# its working tree for capture runs only; the game itself does not need it.
+set(SEGACD_ENGINE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/external/segacdrecomp"
     CACHE PATH "Shared Sega CD engine source root")
 if(NOT EXISTS "${SEGACD_ENGINE_ROOT}/runner/cd/machine.h")
     message(FATAL_ERROR "Sega CD engine not found at ${SEGACD_ENGINE_ROOT}")

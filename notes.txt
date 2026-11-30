@@ -614,3 +614,16 @@ FF TEST 1 (user): game stopped right after setting 2x; audioFaults=16 (= FAULT_M
   averages k frames into one, and that block is pushed at the next push call (inside the device
   lock). CMake: -Wl,--wrap=rab_push,--wrap=rab_try_push_prepared.
 FF TEST 2 (user): "everything seemed great", several multipliers, battles faster. Wishlist 2 DONE.
+
+## Release step 2 (Nov 30): engine as submodules
+tools/vay_engine_setup.sh: clones external/segacdrecomp (mstan/segacdrecomp @73c9508, with its
+  initialised submodules segagenesisrecomp @767e17d -> m68k/z80 cores + shared-cores, and
+  recomp-image-core @43ffef5) and external/z80-frontend (mstan/smsggrecomp @7d644bc) FROM THE
+  LOCAL SonicCDRecomp copy (no download, hardlinked objects), sets GitHub remotes, registers them
+  with git submodule add, absorbs git dirs, applies patches/segacdrecomp-probe.patch in the engine
+  working tree (identical to the SonicCD copy's diff). Unused rbengine/recomp-net/s1disasm stay
+  uninitialised.
+Paths switched: CMakeLists SEGACD_ENGINE_ROOT default external/segacdrecomp; vay_generate.py
+  ENGINE/Z80_FRONTEND external/...; build passes -DSEGACD_ENGINE_ROOT (overrides the cached old
+  path); build/tools and build/z80-frontend are started fresh when configured from the old
+  location (stale_cache). vay_probe.sh default engine path. First build after this = full rebuild.

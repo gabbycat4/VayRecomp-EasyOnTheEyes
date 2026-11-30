@@ -8,7 +8,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
-ENGINE=${ENGINE:-$ROOT/SonicCDRecomp/external/segacdrecomp}
+ENGINE=${ENGINE:-$ROOT/external/segacdrecomp}
 BIOS="$ROOT/Sega CD (U) - Model 1 v1.10 (1992).bin"
 DISC="$ROOT/work/vay.sgcd"
 TOOLS="$ROOT/build/tools"

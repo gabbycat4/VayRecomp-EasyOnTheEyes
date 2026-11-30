@@ -10,5 +10,8 @@ else
 fi
 export SEGACD_LAUNCHER_PACKAGE_HOME="$package"
 export SEGACD_LAUNCHER_PAYLOAD_ROOT="$appdir/usr/bin"
+# Overlays such as MangoHud arrive through LD_PRELOAD: keep it for the game process only
+# (the launcher hands it back), not for the file pickers and the disc converter.
+export SEGACD_LAUNCHER_HOST_PRELOAD="${LD_PRELOAD:-}"
 unset LD_LIBRARY_PATH LD_PRELOAD
 exec python3 "$appdir/usr/bin/launcher.py" "$@"

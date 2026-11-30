@@ -647,3 +647,4 @@ README.md (features, playing, how 240 Hz works, tested, building, credits incl. 
 LICENSE (Required Notice lines + unchanged PolyForm NC 1.0.0 text from SonicCDRecomp).
 Display name "Vay: Easy on the Eyes", version 0.1.0, AppImage Vay-EasyOnTheEyes-0.1.0-x86_64.AppImage.
 Commit d8b4e9b accidentally included the AppImage (7.2 MB), its .sha256 and launcher/__pycache__ -> .gitignore extended; user amends the commit before the first push.
+MangoHud did not show in the AppImage: AppRun unset LD_PRELOAD (SonicCD isolation rule) and the launcher popped it. Fix: AppRun saves it in SEGACD_LAUNCHER_HOST_PRELOAD; launcher.py restores it for the game process only (pickers/converter stay clean).

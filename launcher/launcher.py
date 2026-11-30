@@ -199,6 +199,10 @@ def run(args: argparse.Namespace) -> int:
     if not binary.is_file():
         dialog("error", f"Game program missing: {binary}", env); return 1
     native_env = env.copy()
+    native_env.pop("SEGACD_LAUNCHER_HOST_PRELOAD", None)
+    preload = os.environ.get("SEGACD_LAUNCHER_HOST_PRELOAD") or os.environ.get("LD_PRELOAD")
+    if preload:                                   # e.g. MangoHud: the game gets it back
+        native_env["LD_PRELOAD"] = preload
     if args.mute:
         native_env["SDL_AUDIODRIVER"] = "dummy"
     libraries = payload.parent / "lib"

@@ -64,8 +64,8 @@ Linux x86_64 only. Windows: unsupported, untested.
 ## Building from source
 
 ```sh
-git clone --recursive https://github.com/gabbycat4/VayRecomp
-cd VayRecomp
+git clone --recursive https://github.com/gabbycat4/VayRecomp-EasyOnTheEyes
+cd VayRecomp-EasyOnTheEyes
 # your BIOS as "Sega CD (U) - Model 1 v1.10 (1992).bin" and your disc as work/vay.sgcd
 # (external/segacdrecomp/tools/segacd/disc_image.py your.cue work/vay.sgcd)
 python3 tools/vay_generate.py capture    # runs the game interpreted to find its code

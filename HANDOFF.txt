@@ -140,3 +140,10 @@ tools/package_release.py, finalize_appdir.py, build-appimage.sh (5) README (feat
 WotES/FF1 methods), LICENSE (PolyForm NC), PERMISSIONS/THIRD-PARTY notes, CHANGELOG (6) GitHub
 repo gabbycat4/VayRecomp (name TBD), push, tag v0.1.0, release with AppImage + SHA256SUMS.
 Wishlist 2 DONE (battle speed). Wishlist 3 (save states) after the first release.
+
+## RELEASED v0.1.0 (Nov 30 2026, ~03:20)
+GitHub: https://github.com/gabbycat4/VayRecomp-EasyOnTheEyes (renamed from VayRecomp), release v0.1.0
+with Vay-EasyOnTheEyes-0.1.0-x86_64.AppImage + .sha256 (rebuilt with the MangoHud/LD_PRELOAD fix).
+git: gh auth setup-git done (push works). User plays from ~/Games/VayRECOMP (AppImage + userdata/,
+save copied from build/native/runtime/vay.brm). Next session: save states (wishlist 3, quick
+same-build snapshot first), more play coverage, later Lunar: Eternal Blue (launcher GAME block reusable).

@@ -627,3 +627,23 @@ Paths switched: CMakeLists SEGACD_ENGINE_ROOT default external/segacdrecomp; vay
   ENGINE/Z80_FRONTEND external/...; build passes -DSEGACD_ENGINE_ROOT (overrides the cached old
   path); build/tools and build/z80-frontend are started fresh when configured from the old
   location (stale_cache). vay_probe.sh default engine path. First build after this = full rebuild.
+Step 2 committed (fd10627), user: game boots fine after the full rebuild from external/.
+
+## Release steps 3-5 (Nov 30): launcher, packaging, README/LICENSE
+launcher/launcher.py (+ launcher/AppRun): adapted from SonicCDRecomp launcher/SonicCD.py, GAME block
+  at the top = everything game-specific (reuse for Lunar: copy + edit the block). First run: Zenity/
+  KDialog pickers for BIOS (SHA-256 checked) and disc .cue; converts once with bundled
+  tools/segacd/disc_image.py into userdata/disc (cache keyed by the cue identity, passes
+  --disc-image-sha256); seeds userdata/vay.brm from seed/blank.brm; settings userdata/vay-settings.ini;
+  log userdata/logs/Vay.log; error dialogs instead of silent failures. userdata/ next to the AppImage.
+tools/segacd_blank_bram.py: empty BIOS-formatted 8 KB BRAM = $FF fill + footer ("___________", $40,
+  free 0x007D x4, files 0 x4, SEGA_CD_ROM 00 01 00 00 00, RAM_CARTRIDGE___); SHA-256 4390aad9...
+  = SonicCDRecomp packager's EMPTY_BRAM_SHA (verified by brute force: zero fill did not match).
+tools/release/make_appimage.sh: WotES-style (SDL2 not bundled, host glibc), stages AppDir (stripped
+  VayRecomp, launcher, disc_image.py, seed, desktop + original SVG icon, README, LICENSE, license
+  texts of segacdrecomp/segagenesisrecomp/ares/recomp-ui/libchdr, BUILD-INFO), refuses BIOS/disc/
+  saves/logs/dumps, pinned+verified appimagetool via the engine's genesis_appimage_tools.
+README.md (features, playing, how 240 Hz works, tested, building, credits incl. insane's hack),
+LICENSE (Required Notice lines + unchanged PolyForm NC 1.0.0 text from SonicCDRecomp).
+Display name "Vay: Easy on the Eyes", version 0.1.0, AppImage Vay-EasyOnTheEyes-0.1.0-x86_64.AppImage.
+Commit d8b4e9b accidentally included the AppImage (7.2 MB), its .sha256 and launcher/__pycache__ -> .gitignore extended; user amends the commit before the first push.

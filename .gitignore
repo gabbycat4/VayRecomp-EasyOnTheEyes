@@ -14,3 +14,7 @@ tools/__pycache__/
 # Reference clones (the engine itself is the submodule external/segacdrecomp)
 SonicCDRecomp/
 segagenesisrecomp/
+# Release outputs (published as GitHub release assets, never committed)
+*.AppImage
+*.AppImage.sha256
+__pycache__/

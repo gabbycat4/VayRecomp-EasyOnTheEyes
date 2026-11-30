@@ -1,0 +1,142 @@
+# Vay (Sega CD) recomp -- handoff (Nov 29 2026)
+
+Full history and findings: notes.txt. Plan: ~/Projects/Vay_SegaCD_recomp_plan.txt.
+
+## Where we are
+- Inputs qualified: Vay (USA) cue/bin (data track SHA-256 b16eb98f...), US Model 1 v1.10 BIOS
+  (SHA-256 807384678ef2...). Converted disc: work/vay.sgcd (payload 7751ddda...).
+- Engine: SonicCDRecomp/external/segacdrecomp @ 73c9508 (Sonic CD's pinned copy, all submodules
+  initialised incl. recomp-image-core and segagenesisrecomp shared-cores) + our
+  patches/segacdrecomp-probe.patch (applied in that working copy, not committed there).
+- Under the probe (interpreted original code) Vay runs: BIOS, opening movie, title, New Game
+  prologue, Continue -> world map, walking, random battle.
+- Native pipeline works: tools/vay_generate.py capture | analyze | generate | build ->
+  build/native/runtime/VayRecomp. Run 6: 9000 frames fully native (boot, movie, title) with no miss; earlier runs reached 66/73/725/743 (Main+Z80 native, audio out),
+  stopped (MISS) when the Sub CPU starts: Main $FFFDA8 / Sub $0002E2 at Subclock 13,963,708.
+- Just added profile "boot-early" (snapshots every 5 frames to 300) to tools/vay_recipe.json
+  to capture those early-boot RAM states. NOT yet captured/generated/built.
+
+## Status Nov 29 evening
+  Native build plays from boot to just before the spider boss with no stop (user play).
+  Save: work/bram/native-before-spider-boss.bram (copy to build/native/runtime/vay.brm to resume).
+  Keep playing; each strict stop -> capture/regenerate. See notes.txt coverage list.
+
+## Next step (as of the first native runs, kept for reference)
+  cd ~/Projects/VayRecomp
+  python3 tools/vay_generate.py capture      # runs only the new boot-early profile
+  python3 tools/vay_generate.py generate
+  python3 tools/vay_generate.py build
+  ./build/native/runtime/VayRecomp --bios "Sega CD (U) - Model 1 v1.10 (1992).bin" \
+      --disc work/vay.sgcd --headless --mute --frames 9000 2>&1 | tail -25
+Then read "frames=" and the "Native execution stopped" line; add the missing state as a capture
+(more snapshot frames / a new profile) and repeat until boot -> title -> field run natively.
+Note: "cpu=" in that line is the LAST cpu that ran, not necessarily the one that missed.
+
+## Files (ours)
+  CMakeLists.txt, game/ (front end from SonicCDRecomp, widescreen removed, Vay disc/BIOS checks)
+  tools/vay_recipe.json (capture profiles; dev-* use the jgenesis save = dev only)
+  tools/vay_generate.py, tools/vay_probe.sh, tools/vay_extract.py, tools/vay_lzss.py
+  patches/segacdrecomp-probe.patch
+  (tools/lz_probe*.py = old throwaway probes, can be deleted)
+
+## Later (after native boot/title/field)
+  Own engine submodule (pin segacdrecomp, apply the probe patch), release-safe recipe (format BRAM
+  via BIOS + scripted New Game instead of the jgenesis save), then Phase 4-6 of the plan:
+  measure world-map motion, 240 Hz GPU layers port from WotES, Easy on the Eyes switches.
+
+## Update Nov 29 late: Phase 4 measured, next = 240 Hz (Phase 5)
+- Native play: no stops through the 3rd character + New Game. One BIOS-screen stop (Sub $60FC,
+  probably a key at the BIOS screen) -> fixed in vay_generate.py (resident BIOS player + extension
+  modules); needs: python3 tools/vay_generate.py generate && python3 tools/vay_generate.py build
+- Measurement tools: game/vay_motion.c (--motion-log FILE [--motion-ram], VAY_MOTION_SNAP_EVERY=N),
+  tools/vay_motion.py (analysis), tools/vay_measure.sh (scripted headless scenario).
+- Results (notes.txt "Phase 4 results"): field scrolls 1 px/frame at 60 (dash 4 px/frame), sprites
+  every frame; battles no scroll, cel animation; no shake; mild fades; user fine with flashes.
+- Phase 5 plan: port WotES presentation layers (gabbycat4/segagenesisrecomp branch wotes:
+  GameVideo.presentation_layers, present_layers(), present thread / display clock / phase lock from
+  PS1_FF1Origins_lessons.txt) into the CD runner (segacdrecomp runner + genesis presentation code),
+  enabled only in field modes (320 px, plane B scrolling); battles/movies keep native pictures.
+  First step: read how segacdrecomp presents frames (game/presentation.c, genesis_hd_gpu,
+  raster jobs) vs the WotES branch, and decide where layers can be built per game step.
+
+## User wishlist (Nov 30) -- after Phase 5 (240 Hz), in this order of request
+Already there: FULLSCREEN. F1/Esc opens recomp-ui settings; Display has fullscreen (desktop =
+  borderless, or exclusive); saved in vay-settings.ini beside the exe (presentation.c
+  RECOMP_RUNTIME_UI_KEY_FULLSCREEN). User always played windowed and didn't know -> mention it in
+  the README / first-run hints.
+
+1. RANDOM ENCOUNTERS toggle (Mods page): e.g. Normal / Half / (maybe Off for testing).
+   Approach: measure first. Find the encounter step counter / threshold / RNG in Main RAM with
+   --motion-ram logs while walking (value that counts steps and resets at each battle), confirm
+   the code in MAINPRG.TSK with Ghidra (68000, load base $FF0200). Then implement game-side in
+   game/ (not in generated code): e.g. between frames, when the counter advances, let only every
+   other step count (Half). Check the game's own options menu first (Working Designs games
+   sometimes have settings). Must not touch saves or change anything when set to Normal.
+2. BATTLE FAST-FORWARD toggle: while in a battle, run N emulated frames per shown frame (2x/3x/4x),
+   normal speed everywhere else. Battle detection already measured: battles use 256 px width +
+   cell h-scroll (field = 320 px full) -> confirm with a RAM mode flag. Audio: either play the
+   sped-up mix (skip/resample) or duck it; decide with the user. Implemented in game/standalone.c's
+   frame loop (game-owned), a Mods-page switch + optional hold-key. Interacts with the 240 Hz
+   present thread (frames-per-present > 1), so do it after Phase 5.
+3. SAVE STATES (slots, save/load from the menu or hotkeys like F5/F8): NOT present in the CD runner.
+   segagenesisrecomp has host save-state persistence (docs/SAVE_STATE_PERSISTENCE.md: snapshot at a
+   resumable native boundary, worker thread writes temp file + atomic replace, slot browser with
+   thumbnails), but segacdrecomp's SegaCD state says "do not serialize this C layout as a public
+   format". So this is engine work: a versioned snapshot of both 68000s (regs, cycles), Z80, VDP
+   (VRAM/CRAM/VSRAM/regs), Main RAM (g_ram), PRG-RAM, Word RAM + mode, backup RAM, CDC/CDD/drive
+   position + subcode timing, RF5C164 PCM, FM/PSG state, gate-array registers, interrupt state,
+   catalog lookup caches reset on load. Validate by save -> load -> run N frames == uninterrupted
+   run (same picture hashes from the motion log). Keep in-game (backup RAM) saves separate.
+
+## Phase 5 in progress (Nov 30)
+Decided: 240 Hz is all game-side (no engine patch): segacd_machine_video_observer() = WotES's
+  capture hook; game/vay_video.c will be the wotes_video.c port, game/presentation.c gets the
+  PresentationClock loop + present_layers(). Details: notes.txt "Phase 5 start".
+Step 5.1 DONE: field frames rebuild exactly from the last-line VDP copy (notes.txt). Was run with:
+  python3 tools/vay_generate.py build ; bash tools/vay_measure.sh worldmap
+  -> [VAY-VIDEO] summary lines + work/measure/worldmap.video.csv
+Next after the result: if 320-px field frames are exact with no mid-frame changes -> port the
+  layer builder (step 5.2) and the present loop (5.3). If not -> look at which lines/parts change.
+Note: the bios-panel capture exists (05:14) and the exe is from 05:17; the user's BIOS-screen
+  button test was not confirmed after that rebuild.
+Step 5.2 DONE (Nov 30): game/vay_video.c builds 6 field layers per frame (B0/A0/S0/B2/A2/S2),
+  exact vs the real picture, slides back to the previous camera exactly (only water animation
+  differs); hidden-strip edge fix = previous frame's plane-B bytes. Run: bash tools/vay_measure.sh
+  worldmap (env VAY_VIDEO_CHECK / VAY_VIDEO_DUMP). Next = step 5.3 present loop (notes.txt).
+Step 5.3 written (Nov 30): first 240 Hz build. Windowed play has high refresh on by default
+  (VAY_HIGH_REFRESH=0 = old 60 Hz path for A/B tests, VAY_PRESENT_LOG=1 = stats). Waiting for
+  the user's first look + the [VAY-PRESENT] numbers (game step time decides: present thread?).
+Step 5.3 first look: uneven (game step 8.6 ms > 4.2 ms window). 5.3b written: game frame on
+  the worker thread, present on main (VAY_GAME_THREAD=0 = off). Waiting for the user's look.
+Nov 30 later: 5.3b worker thread (240 FPS flat in MangoHud), 5.3c dither blending (fences OK),
+  5.4 sprite glide (user: fine), calmer dash written (game/vay_mods.c + generator image
+  vay_mainprg_calmdash; needs `generate` then `build`). Mods-page UI for the switches still to do
+  (env vars for now: VAY_HIGH_REFRESH, VAY_GAME_THREAD, VAY_DITHER_BLEND, VAY_SPRITE_GLIDE,
+  VAY_CALM_DASH). Then wishlist: random encounters, battle fast-forward, save states.
+
+## PHASE 5 DONE (Nov 30 2026) -- user: "seemed great"
+Map screens: 240 Hz GPU layers (vay_video.c), game on worker thread, NPC glide, fine-pattern
+smoothing; battles/movies/menus/title: game's own pictures repeated on the display clock (steady
+240). Calmer dash (vay_mods.c + generator image vay_mainprg_calmdash). F1 menu switches: Video ->
+High refresh rate; Easy on the Eyes -> Smooth fine patterns, Smooth character motion, Calmer dash
+(saved in vay-settings.ini; env vars override for tests). Battles measured: nothing slides.
+NEXT: wishlist 1 = random encounters (Normal / Half), then 2 battle fast-forward, 3 save states.
+NOTHING COMMITTED YET in VayRecomp (git has no commits) -- suggest the user commits.
+Wishlist 1 DONE (Nov 30): Random encounters Normal/Half/Quarter/Eighth (F1 > Gameplay), via
+  $FF93F8 countdown refill at $FF932C (credit: insane's romhacking.net hack). User: perfect.
+Wishlist 2 WRITTEN: Battle speed Normal/2x/3x/4x (F1 > Gameplay), sped-up sound (vay_ff.c,
+  --wrap=audio_flush). Needs build (no generate). Waiting for the user's test.
+
+## RELEASE PLAN (Nov 30, user wants GitHub + AppImage; Phase 7)
+Rules (SonicCDRecomp RELEASING.md / LICENSE): engine + SonicCD-derived game files are PolyForm
+Noncommercial 1.0.0 (+ PERMISSIONS.md: donations/ads OK, must stay free). Release = native game
+only; never BIOS, disc, extracted programs, generated catalogs, dumps, saves.
+Steps: (1) first local commit [given to user] (2) engine as a git submodule external/segacdrecomp
+@73c9508 + CMake default path (repo self-contained; probe patch stays in patches/) (3) launcher:
+adapt SonicCDRecomp launcher/SonicCD.py + AppRun (zenity/kdialog picks BIOS + .cue, converts with
+bundled tools/segacd/disc_image.py, caches .sgcd, seeds blank BRAM) (4) packaging: adapt
+tools/package_release.py, finalize_appdir.py, build-appimage.sh (5) README (features table, how
+240 Hz was done, coverage, credits: mstan segacdrecomp/SonicCDRecomp, insane's battle-rate hack,
+WotES/FF1 methods), LICENSE (PolyForm NC), PERMISSIONS/THIRD-PARTY notes, CHANGELOG (6) GitHub
+repo gabbycat4/VayRecomp (name TBD), push, tag v0.1.0, release with AppImage + SHA256SUMS.
+Wishlist 2 DONE (battle speed). Wishlist 3 (save states) after the first release.

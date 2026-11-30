@@ -1,0 +1,616 @@
+# Vay (Sega CD, USA) recomp notes
+
+## Phase 0 (Nov 29) -- inputs checked
+
+Disc: "Vay (USA)" .cue + 22 .bin (Redump-style split), 454 MB
+  Track 01 MODE1/2352 data, Tracks 02-22 AUDIO (CDDA music) -> right format, not ISO
+  cue                SHA-256 8e49ec27d2aeaa5f4f67c2f46d32b5c259cf8b771c4cbde5aae0a91c34eb75b8
+  Track 01 (data)    SHA-256 b16eb98f5e7ff86567435ed8599d297e9b8ca09c63b70c51b8c11af0da90c288
+  all tracks concat  SHA-256 d02ba05d3f992d53136efb7f33f0c578a56d7ec5588695767d83ef1f6f6f1adb
+  (TODO: compare with the Redump entry for Vay (USA))
+Header (sector 0): SEGADISCSYSTEM, SEGAIPSAMP; "SEGA GENESIS T-127 1994.JUN VAY",
+  serial GM T-127025-00, I/O "J", region U.
+  IP at disc offset $800 size $800; SP at $1000 size $7000.
+ISO9660 PVD at sector 16, volume "VAY" -> tools/segacd/sgcd_owned_extract.py should list the files.
+Also in the folder: "Vay (USA).ramc" (128 KB) and "Vay (USA).sav" (8 KB), written Nov 29
+  by an emulator (backup RAM / RAM cart). Keep as reference saves.
+
+BIOS present: "Sega CDX (U) - v2.21x (1993) [b].bin", 131,072 bytes
+  SHA-256 6a698d95c76cefbde6a676b1b67ad824efac97fc80d59eb3928f1b04696f02dc
+  SHA-1   830b414197f388da0abf2b5ff55dafc84781d9e5
+  MD5     851ec2eddb88d21861f56e51eca07467
+  Header: "CDX BOOT ROM 09/07-1993 2.21X", region U.
+  PROBLEM 1: GoodTools "[b]" = flagged BAD dump. Do not build on it.
+  PROBLEM 2: engine's Sega CD backend is qualified on US Model 1 v1.10
+    (SHA-256 807384678ef259494d943eddb6954dfc7069693d0dde0c424e2028488d88e81a, CRC32 c6d10268).
+    BIOS code is part of what gets recompiled/covered, so using the same BIOS as Sonic CD
+    reuses all that work. A different BIOS = new BIOS coverage on a strict runner.
+  -> Need: US Model 1 v1.10 BIOS dump (user's own). Record its hashes here when present.
+
+Engine: local clone in WarriorsOfTheEternalSunRecomp/segagenesisrecomp already has
+  origin/feature/segacd-backend fetched (tip 4aee166 "Refresh Sega CD backend architecture,
+  setup and release status"). WotES 240 work is on fork/wotes (3e06c03 presentation_layers).
+  Fresh clone for Vay recommended (don't disturb WotES).
+
+Disk: Projects drive 98% full (~12 GB free) -- clear space before building (generated C +
+  build trees + SonicCDRecomp clone).
+
+## Phase 0 done (Nov 29)
+Fresh engine clone: VayRecomp/segagenesisrecomp @ 4aee166 (feature/segacd-backend),
+  m68k-recomp-core 7233852, z80-recomp-core 4dfc5fc (feature/segacd-ordered-z80-bus).
+Synthetic tests: ctest 35/35 passed (4.04 s), user's machine.
+SonicCDRecomp cloned into VayRecomp/SonicCDRecomp (reference project).
+
+## Phase 1 start: disc inventory (Nov 29)
+Converted: work/vay.sgcd via tools/segacd/disc_image.py (475,895,072 bytes).
+  (its temp file could not be deleted -> moved to _to_delete/, it's a hardlink, no extra space)
+tools/segacd/sgcd_owned_extract.py -> 0 files: it only takes *.MMD / *.BIN (Sonic CD naming).
+  Vay needs its own extraction list (game-owned, per the setup doc).
+ISO root: 736 files, flat (no subfolders). By extension, with a 68000 pattern scan
+(RTS 4E75, JSR/BSR counts in the first 64 KB of up to 40 files each):
+  .TSK   6 files     85 KB  CODE. MAINPRG.TSK 59,392 B is plain 68000, starts
+                            btst #1,$C00005 (VDP status) = Main CPU side, 557 RTS.
+                            TITLE.TSK, TITLE2.TSK, STAFF.TSK, FIGHT16.TSK, FONT816.TSK:
+                            4-byte size + LZ-style flag bytes = compressed; TITLE*.TSK
+                            hold VDP writes (move.w #$8124,$C00004) -> Main CPU code.
+  .SF  109 files    290 KB  no RTS: likely compressed event/script data (per area: FLD*, town
+                            names). If scripts are bytecode, the strict runner never sees them
+                            as code -> good. CHECK by decompressing a couple.
+  .MB  100 files    1.7 MB  map blocks per area, a few RTS/JSR hits in sample -> CHECK
+                            (compressed noise vs. small code overlays).
+  .A   126 files    1.0 MB  character graphics (…CHR.A)
+  .PC  254 files    0.96 MB portraits/pictures (H000-H183, P0A-P5K, K0A-K2A)
+  .BG  114 files    1.5 MB  monster battle graphics (MONS000-175)
+  .AF   18 files  108.6 MB  anime cutscene streams (AA-AQ, ANIM) = most of the disc
+  .ROM   1 file     4.6 MB  MC_MSG02.ROM, message/voice? data
+  .WR, .AA, .DAT, .TXT small data
+Not files: IP (Main initial program, disc $800 size $800) and SP (Sub program, disc $1000
+  size $7000) from the boot header -> both must be cataloged.
+First estimate: code = IP + SP + MAINPRG.TSK + ~5 small compressed TSKs (+ whatever the
+  Sub program loads into PRG RAM). Much smaller code surface than "one module per area" feared.
+Next: decompress the .TSK format (find the routine in MAINPRG/SP), confirm .SF/.MB are data,
+  find the Sub program's own loader and what it puts in PRG RAM.
+
+## Phase 1: code inventory DONE (Nov 29)
+Tools (VayRecomp/tools, my scripts; outputs in work/, never commit work/):
+  vay_extract.py  TRACK01.bin OUTDIR [--all]  -> ISO files + IP.bin + SP.bin + manifest.tsv
+                  (718 files, .AF cutscenes skipped by default, 12 MB)
+  vay_lzss.py     IN [OUT] | --all FILESDIR OUTDIR  -> 711 files unpacked to work/unpacked
+  lz_probe.py / lz_probe2.py: brute-force probes, superseded (can go)
+Compression (read from the game's own routine, SP.bin $11B0, 2nd copy $1D7C):
+  Okumura LZSS. 4-byte BE header = COMPRESSED byte count (file size - 4). Flags LSB-first,
+  1 = literal. Ref 2 bytes: pos = b0 | (b1&$F0)<<4, len = (b1&$F)+3. 4 KB ring, start $FEE.
+  Decoder in SP: src $203002 (Word RAM), dst $210000, count word at $203000.
+  Ring initial contents: game uses a buffer at SP+$123C without clearing it (looks like code
+  bytes!). 662 data files differ between ring-init 0 and $20; code files don't matter for
+  inventory. For graphics accuracy later: the runner runs the real routine, so no issue there.
+Verdict per type (unpacked, RTS/JSR/BSR/MOVEM counts):
+  .SF  108  = EVENT SCRIPTS (bytecode, name the assets: FLD3A.SF -> PENAN, FLD3A, FLD3ACHR,
+              DRACHR). 0 RTS. NOT code -> strict runner never sees them as code.
+  .MB  100  = maps (start with palettes), 0 RTS.  .A/.BG/.PC/.AA/.DAT = graphics/data.
+  STARTUP.SF (not packed) = monster/name table (GELATINOID...). FIGHT16/FONT816.TSK = fonts.
+  CLICK1.WR (not packed, 36 KB, 0x81 0x83 bytes) = probably RF5C164 PCM sample.
+CODE (the complete list from the disc):
+  IP.bin        2 KB   Main CPU boot. Copies Word RAM $200000 -> $FF0200 ($FB00 B) and
+                       jumps to $FF0200. Also an interrupt stub at $FF01C0.
+  SP.bin       28 KB   Sub CPU program ("MAIN SPSAMP"). Disc reads, LZSS, PCM, etc.
+  MAINPRG.TSK  58 KB   Main CPU game program, runs from 68K work RAM $FF0200 (code in RAM!
+                       catalog must be guarded). Loaded by SP by sector (LBA 2286), name not
+                       in any program. Loads everything else BY NAME (string table:
+                       FONT816.TSK CLICK1.WR TITLE.TSK TITLE2.TSK MAIN.SF TEST.AF STAFF.TSK
+                       STARTUP.SF MONS000.BG H000.PC MAGICS.AA P0A.PC ...).
+                       125 refs to $A120xx (Main<->Sub gate array).
+  TITLE.TSK    34.7 KB Main CPU, runs in Word RAM $2000xx (lea $2006B6 etc.)
+  TITLE2.TSK   26.7 KB Main CPU ("LICENSED BY SEGA ENTERPRISES")
+  STAFF.TSK     6.0 KB Main CPU, credits
+  + the BIOS (v1.10 needed), + Z80 sound driver (location TBD: no $A00000 refs in MAINPRG;
+    check IP/SP/BIOS), + any code the programs copy around at run time.
+  Total game code ~155 KB in 6 pieces. Areas/towns/dungeons are scripts + data, so the
+  "one code module per area" risk from the plan looks mostly gone. Play-through coverage is
+  still needed for code PATHS inside these 6 pieces, not for new modules.
+Next: confirm with a real boot (needs v1.10 BIOS): log every program the runner sees,
+  compare with this list. Then the Vay project skeleton modelled on SonicCDRecomp.
+
+## BIOS qualified (Nov 29)
+"Sega CD (U) - Model 1 v1.10 (1992).bin", 131,072 bytes
+  SHA-256 807384678ef259494d943eddb6954dfc7069693d0dde0c424e2028488d88e81a  = engine's qualified BIOS
+  CRC32 c6d10268 (matches SEGA_CD_SETUP.md). Header "SEGA-CD BOOT ROM 10/11-1992 1.10".
+  USE THIS ONE. The CDX v2.21X [b] file stays unused.
+
+## Engine layout changed since the plan (Nov 29)
+SonicCDRecomp (f314ec0, v0.0.5) no longer builds on segagenesisrecomp feature/segacd-backend.
+It pins a separate engine repo, mstan/segacdrecomp (submodule external/segacdrecomp @ 73c9508),
+which itself pins segagenesisrecomp (external/segacdrecomp/external/segagenesisrecomp) + the
+m68k/z80 cores, plus external/z80-frontend = mstan/smsggrecomp @ 7d644bc.
+Game repo = CMakeLists.txt that sets SEGACD_GAME_TARGET/SOURCES and add_subdirectory(engine),
+game/*.c (standalone.c, standalone_program.c, loading, presentation), tools/build.py
+(BIOS-formatted BRAM, owned captures, catalog generation, source-hash checks, strict build),
+launcher/, release/. ~4,500 lines of game C, most of it Sonic-specific rendering/widescreen.
+=> Vay should follow THIS layout: VayRecomp pins segacdrecomp, not the old branch.
+   The VayRecomp/segagenesisrecomp clone (feature branch) stays useful for its tools/tests.
+
+## How the CD engine generates code (read Nov 29)
+SonicCDRecomp tools/build.py -> segacdrecomp tools/segacd/owned_native_generate.py with a per-game
+RECIPE (tools/segacd/sonic_cd_us_recipe.json.gz, schema SegaCDOwnedNativeRecipe1):
+  inputs (BIOS + disc SHA-256), capture_profiles (probe runs: deadline, snapshot frames,
+  scripted pads "frame:duration:mask", backup RAM), images (332 for Sonic: cpu, prefix,
+  load_base, source = owned_file slice | probe_capture RAM dump | derived vectors, roots
+  usually EVERY even address in the range [start,end,2], guard_sha256), z80_stages,
+  qualifications. Native code is generated per image with byte guards; runtime has no fallback.
+Probe = segacd_bios_floor_probe (tests/segacd/bios_dual_probe.c): runs BIOS + disc with the
+  interpreter ("floor"). usage: PROBE BIOS SUBCLOCK_DEADLINE DUMPDIR DISC.sgcd [START_FRAME].
+  Env: SEGACD_PROBE_SNAPSHOT_FRAMES (<=64 frames: frame-NNNN.ppm + main-ram/sub-prg/word-ram/
+  vdp/z80 dumps), SEGACD_PROBE_PAD_EVENTS (frame:dur:mask, Start=0x80) +
+  _OVERRIDE_START=1, _VECTOR_CHANGES, _PC_ROOTS, _BRAM_IMAGE, _CAPTURE_AUDIO.
+  Deadline in sub-CPU clocks (12.5 MHz, ~208k per frame; Sonic used 650,000,000 ~ 3100 frames).
+Plan for Vay: Vay's code images come from probe captures (MAINPRG in Main RAM $FF0200,
+  TSKs in Word RAM, SP in PRG RAM) + BIOS + boot area. Write a Vay recipe like Sonic's.
+tools/vay_probe.sh: builds the two tools into build/tools (from SonicCDRecomp's engine copy
+  for now) and runs the probe -> work/probe/<run>/.
+
+## FIRST BOOT (probe, interpreted original code) -- Nov 29, run work/probe/boot1
+Engine tools built from SonicCDRecomp/external/segacdrecomp @ 73c9508 (needed extra submodules:
+  segacdrecomp external/recomp-image-core + segagenesisrecomp external/shared-cores/{recomp-audio,
+  recomp-diagnostics, recomp-input, recomp-mod, recomp-persistence, recomp-presentation, sega-psg}-core;
+  NOT in BUILDING.md).
+Run: deadline 650,000,000 sub clocks, snapshots every 60 frames to 3000, no pads. Ran to deadline,
+  no fault. 53 MB output. media_sectors 1252, stamp ops 1234, CDDA 0 sectors, PCM 0 samples.
+Screens (contact_sheet.png):
+  f180-780  BIOS "SEGA / SEGA CD, Press the START BUTTON" (Ver 1.10) -- disc booted with no Start press
+  f840-1500 Sonic + "PRODUCED BY OR UNDER LICENSE FROM SEGA" (disc IP license screen)
+  f1560-1920 black (loading), f1980-2280 VAY logo fading in, f2400-3000 starfield (opening intro,
+  256-px wide mode), still animating at the deadline. End: Main PC $2081xx (Word RAM = TSK code),
+  Sub PC $7ABE (SP loop).
+Floor PCs unique: main 351, sub 693 (this epoch). No CDDA yet -> music not reached / starts later.
+Next: longer run (DEADLINE ~2e9) + Start presses to reach the title menu and NEW GAME.
+
+## Probe runs title1 / intro1 (Nov 29)
+Engine patch: patches/segacdrecomp-probe-max-steps.patch (env SEGACD_PROBE_MAX_STEPS; stock cap
+  100M steps ~ frame 3770). vay_probe.sh sets MAX_STEPS default 2e10 and always rebuilds.
+intro1 (4e9 clocks, snaps every 300 f, Start every 600 f from 3600), fully interpreted, no faults:
+  f2400-7800 opening movie streamed (~75 sectors/s, AE.AF from LBA ~13161): Earth/moon, mech.
+    Game does NOT read the pad during the movie (Start ignored) -- matches real Vay.
+  f8100-8400 title screen (VAY logo, (C)1994 Working Designs / 1993 SIMS). Pad read at $2067FC.
+  Start -> "Backup RAM is not yet formatted. Please FORMAT from the SEGA-CD option screen!"
+    -> back to BIOS CD player (f9300) -> boot again. Correct original behaviour (probe BRAM empty).
+User (jgenesis): title menu = New Game / Continue ("Choose a file to load"); idle -> first movie.
+BRAM: "Vay (USA)/Vay (USA).sav" from jgenesis = formatted 8 KB internal BRAM
+  (SEGA_CD_ROM / RAM_CARTRIDGE___ footer), holds save 1 LORATH LEVEL3.
+  Copied to work/bram/jgenesis-lorath.bram, SHA-256 637a604b52d7003c2c4449b6c4626e77cda40d83160bb5d045c3b58054161047.
+  Probe: SEGACD_PROBE_BRAM_IMAGE=<file> (read only).
+newgame1 (jgenesis BRAM, Start every 240 f from 8160): Start accepted at f8160 (title) and f8400
+  (file menu -> New Game) -> prologue movie (wedding at the castle, airships, mech), streamed
+  f8640-11880+, Start ignored during it. Pad bits: Up 01 Down 02 Left 04 Right 08 B 10 C 20 A 40 Start 80.
+continue1 (Nov 29): pads 8160 Start, 8300 Down, 8400 Start, then Right/Down/Left/Up 60 f each
+  from 10000, A at 11000, B at 11300. RESULT: GAMEPLAY under the probe (all interpreted, no fault):
+  f8400 "Choose a file to load" with cursor on 1:LORATH; f8760+ WORLD MAP, Sandor L3 HP57 MP15,
+  129 G, side panel; walking scrolls the map (f10260); random battle vs 3 SLUGWORT (f11040+),
+  battle menu ATTACK/MAGIC/DEFEND/AI/RUN/ITEM, A = attack with BRONZE SWORD.
+  Main PC in MAINPRG ($FF6Dxx-$FF7Dxx) during field/battle, Sub in SP ($61xx).
+  contact_sheet.png saved. These runs = the capture set for the first Vay recipe:
+    boot1 (empty BRAM), intro1, newgame1 (prologue movie), continue1 (field + battle).
+
+## Recipe groundwork (Nov 29)
+Engine's own pipeline is Sonic-locked: native_catalog_build.validate_owned_inputs() requires Sonic's
+  disc payload hash; Z80 catalog name hard-wired "sonic_cd_z80_step" (also in engine CMake: keep that
+  name). Base prefixes required by engine CMake: segacd_bios, segacd_main_ram, segacd_sub (+ optional
+  segacd_boot_main, segacd_boot_sub, segacd_sub_patch); everything else = EXTRA_{MAIN,SUB}_MODULES.
+  Reusable as-is: probe, segacd_module_recompiler, m68k_catalog audits, guard_records/guard_digest,
+  z80_native_generate, write_initial_cache. => Vay gets its own tools/vay_generate.py.
+Sonic's base images for reference: bios (whole ROM, every word); main_ram = BIOS RAM JMP vectors
+  $FFFD06.. (pc_list 29); sub = Sub PRG $0-$FFFF capture at frame 50; boot_main = disc $200-$7FFF ->
+  $FF0000; boot_sub = disc $1000-$7FFF (SP) -> $6000; sub_patch = BIOS-written handler $5E80 (896 B).
+Front end: standalone.c (widescreen optional -> plain pixels), presentation*.c (only Sonic size
+  constant), segacd_standalone_services_install() hook (Sonic: fast loading; Vay: no-op for now).
+Where Vay's code lives (from RAM captures):
+  MAINPRG.TSK resident at $FF0200 the whole game (>99% bytes unchanged, a few variables inside).
+  SP: first 10 KB ($6000-$87FF) stays; $8800+ becomes buffers.
+  SP.bin's later part is MAIN-CPU code copied into BOTH Word RAM banks (1M mode, movie player);
+    contains a 2nd LZSS decoder copy; Main runs it at $2081xx during movies.
+  TITLE.TSK (logo) and TITLE2.TSK (title menu) load at Word RAM $200000 (2M mode).
+  Word RAM 1M mapping (engine): offset = (o & 0x1FFFE)<<1 | bank<<1 | (o&1), main bank = RET bit.
+  Z80 driver present (~4.7 KB, 3 variants seen).
+tools/vay_recipe.json (schema VayOwnedNativeRecipe0): 3 capture profiles (boot-unformatted,
+  dev-newgame, dev-continue-field; the dev ones use the jgenesis save = NOT for release).
+tools/vay_generate.py: phases capture (probe with SEGACD_PROBE_PC_ROOTS=1 -> executed PCs per
+  snapshot epoch, work/gen/captures/<id>/) and analyze (executed PCs per region -> analysis.json).
+
+## Generate + build pipeline (Nov 29)
+analyze (3 profiles, PC roots): Main 8463 PCs: BIOS, IP $FF0000-01D6, MAINPRG $FF0200-$FFE640,
+  vectors $FFFD06-$FFFDA8, Word RAM $200000-07F6 / $2065xx / $208000-81C0. Sub 4980 PCs: Sub BIOS
+  $200-$5F8E, SP $602A-$87C0, $18010-$19246 = BIOS Sub extension (only frames 0-600, BIOS stage;
+  Sonic recipe has the same "segacd_sub_bios_extension" at $18000). Early $6000 = BIOS CD-player
+  Sub program, not Vay's SP.
+vay_generate.py generate: tool build (module recompiler + probe in build/tools, SmsRecomp in
+  build/z80-frontend) -> static images (bios, boot_main, boot_sub, vay_mainprg, vay_title,
+  vay_title2; every word) generated first; their guarded entries give exact instruction lengths ->
+  capture-derived variants per region (a PC is covered when an image guards exactly its
+  instruction bytes; new variants are decoded once to get their lengths too) -> catalogs ->
+  Z80 (<=8 distinct sound-RAM snapshots) -> work/gen/catalogs/{images.json,
+  vay-native-initial-cache.cmake}. First naive plan (10-byte windows) gave 402 images; with exact
+  lengths expected far fewer.
+Game project: CMakeLists.txt (target VayRecomp, engine = SonicCDRecomp's copy for now),
+  game/standalone.c (Sonic's, widescreen removed -> vay_widescreen.h stubs, vay.brm,
+  vay-settings.ini), standalone_program.c (accepts BIOS CRC C6D10268 + Vay SGCD payload
+  7751ddda947346ba5c27c9264c877b3eae5ebb4c5f1f7432de15abb0518ed8c5), presentation*.c (title Vay,
+  view width 320), vay_services.c (no-op services hook), vay_limits.h.
+
+## First native build + run (Nov 29)
+generate: 23 catalogs (6 static + 17 capture-derived), all audits ok, 0 failed; Z80 from 3 distinct
+  snapshots. build: build/native/runtime/VayRecomp (32 MB). work/gen/catalogs 78 MB, build/native 454 MB.
+Run 1 (headless): "Native execution stopped result=1 (MISS) cpu=0 main=0004A0 sub=000000 Z80=0000
+  miss=0000 at Subclock=4207", nativeMain=263, nativeZ80=0. cpu= is the LAST cpu that retired, not
+  the one that missed. BIOS entry $4A0 exists (2D00 MOVE.L D0,-(A6), stack setup).
+  Diagnosis: Z80 misses at $0000 at power-on (runs from sound RAM before any driver); our Z80
+  catalog only had in-game driver snapshots. Sonic has profile z80-prestart-ff (frames 1,26,30).
+  Fix: recipe profile z80-prestart (fill FF, deadline 12.5M, snapshots 1..58); generate puts
+  power-on snapshots first in the Z80 variant list (max 8).
+Run 2 (after z80-prestart): 66 frames native! nativeMain 865,446, nativeSub 105, nativeZ80 244,829,
+  audio output ok. Stop: MISS main=$FFFDA8 sub=$0002E2 Z80=$0769 at Subclock 13,963,708 = the
+  moment the Sub CPU starts (probe logs show sub_pc 2B6/2E2 at 13.96M too). Early-boot RAM states
+  (BIOS vector $FFFDA8, Sub BIOS in PRG RAM) not captured (earliest snapshot was frame 300).
+  Fix: profile boot-early (fill FF, 63M clocks, snapshots every 5 frames 5..300).
+Run 3 (z80-prestart + boot-early): 73 frames; stop at Sub $5F34 = Sub BIOS JMP table ($5F28-$5F87)
+  being rewritten (frame ~74, between 5-frame snapshots). Fix: generate turns every recorded
+  sub-vector-change state (probe SEGACD_PROBE_VECTOR_CHANGES files) into a 96-byte module whose
+  roots are the JMP slots (49 states; $5F34 = JMP $020C in states 6-37).
+Run 4: 725 FRAMES NATIVE (~12 s; Main 8.1M, Sub 7.2M, Z80 4.0M instr; audio 2.7M samples).
+  Stop: Sub $806C during the BIOS "Press Start" screen. Executed in epoch 600-900, but the
+  frame-900 snapshot already holds Vay's data there (BIOS CD-player Sub program at $6000+
+  replaced by SP ~frame 840). Fix: dynamic images also use the epoch's START snapshot.
+Build speed: each round took ~13.5 min (all modules in new dirs + LTO). Now: content-hash module
+  names (vay_<cpu>_<tag>_<base>_<sha10>), modules with unchanged bytes/roots/generator reused in
+  place (record.json key), stale ones removed, Z80 reused when sources unchanged, cmake cache
+  rewritten only on change; build uses GENESIS_NATIVE_IPO=OFF (build --release turns LTO on).
+  First build after this change is still full (new names), later ones incremental.
+Run 5 (incremental build, 4 min total!): 743 frames. Stop: MISS Main $FFFD06 (BIOS RAM JMP table,
+  rewritten as the disc boots; Sonic needs ~30 $FFFD06 variants). Fix: probe patch records every
+  DISTINCT state of $FFFD00-$FFFDBF (env SEGACD_PROBE_MAIN_VECTOR_CHANGES=1 ->
+  main-vector-state-NNNNNN.bin + main-vector-states.jsonl); generate makes a module per state
+  (roots = JMP opcodes 4EF9). Patch file now patches/segacdrecomp-probe.patch (step limit + this).
+  capture now rebuilds the probe first and replaces (deletes) a re-run profile's old folder.
+  All profiles must be re-captured once (probe changed): capture --force.
+Run 6 (probe compile fix: capture_main_vector_changes declared before use; tool builds now show
+  compiler output on failure): capture --force + generate (180 catalogs ok: 102 new, 72 reused; Z80
+  reused) + build ~6.5 min.
+  >>> 9000 FRAMES FULLY NATIVE, NO MISS <<< (headless, no pads: BIOS, license, logo, opening movie,
+  title, loop). nativeMain 109.8M, nativeSub 145.0M, nativeZ80 51.3M, floor 0, audio 33.6M samples,
+  audioFaults 0, media resident reads 7157 / prefetch hits 1326, BIOS table services 2.
+Next: windowed play with the jgenesis save copied to build/native/runtime/vay.brm (default backup
+  path beside the exe), Continue -> field/battle; each strict stop = add a capture profile/frames.
+Run 7 (WINDOWED, user played): boot -> title -> Continue LORATH -> world map -> battle, all native
+  with sound (~3044 frames). Stop right after the battle: Sub $2E60 (Main waiting at $FF03A0 =
+  MAINPRG disc-load wait). $2E60 = Sub BIOS service dispatch table (BRA.W column), a service never
+  executed in any capture; our Sub BIOS module only had executed PCs as roots.
+  Fix: resident_capture_images(): Sub BIOS PRG RAM $0000-$57FF (identical in all 158 post-boot
+  snapshots; variables from $581C) as a fixed module, every word = entry (like Sonic's segacd_sub).
+Run 8 (WINDOWED, Sub BIOS resident every-word module): user played "for a bunch" with NO STOP,
+  from boot up to just before the SPIDER BOSS. Native boot, movie, title, Continue, world map,
+  towns/dungeon areas, battles, menus. Save backed up: work/bram/native-before-spider-boss.bram.
+Coverage list (area / status):
+  BIOS + license + logo + opening movie + title ......... native OK (headless 9000 frames)
+  Continue LORATH, world map, random battles ............ native OK
+  areas up to the spider boss ........................... native OK (user play, Nov 29)
+  spider boss and beyond ................................ untested
+  New Game prologue movie natively ...................... untested (captured under probe)
+  ending / STAFF.TSK credits ............................ untested
+Run 9 (user play, Nov 29 late): beat the spider boss, played to the THIRD CHARACTER, then NEW GAME
+  (prologue movie natively) -- NO STOPS. Movies play. Save: work/bram/native-third-character.bram.
+  Coverage list update: spider boss + areas to 3rd character OK; New Game prologue OK.
+
+## Phase 4: measurement tooling (Nov 29)
+game/vay_motion.c (+ standalone.c options --motion-log FILE [--motion-ram]): VAYMOT1 log, one
+  record per frame after the frame completes: VDP regs, VSRAM, h-scroll table (224 lines at reg13),
+  sprite table (80 entries at reg5), CRAM, FNV hash of the finished picture, FNV of VRAM,
+  optional full Main RAM. Read-only; no engine change.
+tools/vay_motion.py LOG [--from --to --csv]: per-second table (new pictures/s, plane A/B scroll
+  changes + typical step, sprite/palette changes, width + hscroll mode), step sizes, gaps between
+  changes, sprite moves. Verified on a synthetic log (30 pics/s, -2 px every 2nd frame).
+tools/vay_measure.sh SCENARIO: headless native run with scripted pad + copy of a save + motion
+  log -> work/measure/<scenario>.{mot,csv,txt}. Scenario "worldmap": jgenesis save, Continue
+  LORATH, walk R/D/L/U 3 s each, then longer walks.
+worldmap measurement 1 (frames 8400-11000):
+  WORLD MAP walking (sec 155-161, frames ~9300-9700): plane B scrolls 1 px EVERY frame (B.h -1 walking
+  right, B.v +1 walking down), 60 new pictures/s, sprites change ~8 frames/s. => map already at 60;
+  240 Hz gain = quarter-pixel positions between frames (WotES-style GPU layers), not filling 20/30 Hz.
+  From frame ~9720: 256 px wide, cell h-scroll, no scrolling, ~27 new pictures/s at uneven 1-5 frame
+  gaps -> cutscene or battle? (no picture yet). Script fix: --dump dir missing made set -e stop
+  before the analyzer; now pictures via VAY_MOTION_SNAP_EVERY (PPM next to the log).
+worldmap measurement 2 (pictures every 60 frames): the 256 px mode from frame ~9720 is a BATTLE
+  (2 Slugwort + Digger Ant; scripted pads just moved the battle cursor). Battle idle: no scrolling,
+  monster idle animation = cel swaps + cursor blink, ~27 new pictures/s at 1-5 frame gaps.
+  => 240 plan: world map = GPU layers at quarter-pixel camera steps (map plane B, HUD plane A/window);
+     battle idle = keep the game's own pictures (cel swaps cannot be interpolated; no frame blending).
+  Still to measure: towns/dungeons (scroll + NPC movement), battle start transition, attacks, spells,
+  damage flashes/shake, fades. Plan: log while the user plays normally (motion log works windowed).
+
+## Phase 4 results: play1 (user played ~4 min windowed, motion log, Nov 29)
+Run 1 of that session stopped at frame 165 (BIOS screen): Sub $60FC in the BIOS CD-player Sub
+  program ($6000+ before Vay's SP), likely a key pressed at the BIOS screen = path no capture saw.
+  Fix: resident (every-word) modules from boot-early frame 300: BIOS player $6000-$B7FF and BIOS
+  Sub extension $18000-$1FFFF (code identical frames 165 vs 300; only scattered variables differ).
+play1.mot (14925 frames; cave -> battle with spell -> out -> dash to town -> battles -> status menu
+  -> town, talk, out/in/out), table in work/measure/play1.txt:
+  * walking (world map, cave, town): plane B scrolls 1 px EVERY frame (1821 h / 1692 v changes at gap 1),
+    60 new pictures/s, sprites change every frame (NPCs/party).
+  * DASH: 4 px per frame (B.h -4 x35, B.v +4 x71).
+  * battles (256 px, cell h-scroll): no scroll, 10-25 new pictures/s at uneven gaps (cel animation).
+  * fades: palette changes over ~7 frames at area changes / battle start. NO screen shake seen.
+  * title/file screens (256 px): plane A v-scroll toggles +-256 every ~7 frames (page flip animation).
+  User: flashes are fine, not a concern.
+DECISIONS: 240 Hz target = field modes (map/cave/town): GPU layers (plane B, plane A/HUD, sprites)
+  at quarter-step camera positions (1 px -> 0.25 px; dash 4 px -> 1 px), WotES presentation_layers
+  ported to the CD runner. Battles + movies: keep the game's pictures (cel swaps, no blending).
+  Easy on the Eyes: nothing required now (no shake, mild fades, user OK with flashes).
+
+## User wishlist recorded (Nov 30): see HANDOFF.txt "User wishlist" -- fullscreen already exists
+  (F1/Esc -> Display); to build after Phase 5: random-encounter toggle (Normal/Half), battle
+  fast-forward, save states (engine work for the CD runner).
+Stop (user, Nov 30): pressed PS4 X (= Genesis B) at the BIOS screen -> frame 299, MISS Main $FFFDA8
+  (BIOS installs another JMP handler when panel buttons are pressed; no capture pressed buttons
+  there). Fix: recipe profile "bios-panel" (all directions/buttons at frames 200-608, Start at 692,
+  snapshots every 20 frames to 1380, Main vector states recorded) -- like Sonic's bios_panel_fda8.
+  Fullscreen = F1/Esc (controller Back/Share) -> Display -> Fullscreen.
+
+## Phase 5 start (Nov 30): where the 240 Hz layers go -- DECIDED, all game-side
+Read: game/presentation.c (game-owned, synchronous present, frame_pacer 59.92 Hz, optional
+  genesis_hd_gpu raster-job path), engine runner/cd/machine.{c,h}, WotES fork/wotes 3e06c03
+  (runner/main.c present_layers + presentation_clock loop) and WotES game/wotes_video.c.
+CD engine copy (segagenesisrecomp 767e17d) already has everything WotES used:
+  - segacd_machine_video_observer(): called after EVERY finished active scanline with the live
+    machine (vdp + pixels[line]) = WotES's per-line presentation_capture hook. Read-only contract.
+  - gvdp_render_scanline / gvdp_capture_scanline / gvdp_compose_span (genesis_vdp_compose.h).
+  - PresentationClock (frame_pacer.h -> retro_presentation_clock_*), same API as WotES's loop.
+  => NO engine patch needed. Plan:
+     game/vay_video.c  = port of wotes_video.c (observer copies the VDP at the last active line,
+                         builds layers once per game step: plane B, plane A/window, sprite groups,
+                         by priority; camera from plane-B scroll; field modes only, 320 px)
+     game/presentation.c = present loop: vsync off, PresentationClock at the display rate,
+                         phase per picture, present_layers() (layer textures uploaded only when
+                         their version changes, drawn at fractional positions, nearest filter);
+                         off when the HD internal-scale path or linear filter is on.
+     Battles (256 px) / movies / menus: present the game's own picture at each due time.
+Step 5.1 (this step): game/vay_video.c capture + SELF-CHECK only (env VAY_VIDEO_CHECK=file.csv).
+  Per frame: per-line hashes (regs minus 10/15/19-23, VSRAM, CRAM, line's h-scroll entry) vs.
+  the last-line state -> mask 1 regs 2 vsram 4 cram 8 hscroll + first changed line; and the real
+  picture vs. a re-render of the last-line VDP copy (diff rows/px). Summary on stderr at exit.
+  Wired into standalone.c (install / per frame / close), CMakeLists, tools/vay_measure.sh
+  (writes work/measure/<scen>.video.csv). Syntax-checked with gcc -Wall -Wextra: clean.
+  Question it answers: can field pictures be rebuilt from the end-of-frame state (WotES method),
+  or does Vay change scroll/palette mid-screen (HUD split, water lines...) -> per-row capture.
+Step 5.1 RESULT (worldmap scenario, 10,993 frames, work/measure/worldmap.video.csv):
+  320 px field (hscroll full): 3021 frames, 3010 EXACT re-rendered from the last-line VDP copy.
+    Mid-frame state changes: 9 frames total, all one-offs at line 0 (mode switches), still exact.
+    Not exact: frame 827 (BIOS/license) and frames 9679-9688 = just before the battle (~9720):
+    no reg/scroll/palette change, diff shrinks ~8 rows per frame (87 -> 17 rows) = VRAM written
+    during the picture (battle-start transition). -> treat as a cut (no in-betweens), fine.
+  256 px (title/battle): 7972 frames, 7968 exact (4 battle frames 9841-9847 few px; battles keep
+    native pictures anyway).
+  => WotES method works for Vay: layers can be built from ONE VDP copy per frame at the last
+     active line. No per-row capture needed. Next: step 5.2 = layer builder in vay_video.c.
+
+## Phase 5 step 5.2 (Nov 30): layers + checks (game/vay_video.c)
+Vay field VDP (motion log): reg16=$00 -> planes 256x256; reg17=$8E -> WINDOW = side panel x 224-319;
+  reg18=$9C (no vertical window); plane A scroll stays 0; only plane B scrolls (camera, H = hscroll
+  entry B, V = vsram[1]); hscroll/vscroll full-screen mode; party = 3 sprites at (112, 96..112).
+Layers per field frame (320x224, reg11&7==0, no shadow/interlace, no mid-frame change):
+  B0 backdrop+plane B (margin 8 px) / A0 plane A+window low / S0 sprites low / B2 B high /
+  A2 A high / S2 sprites high = VDP priority order. Rows from gvdp_capture_scanline on a copy.
+  Margin = second capture with B scroll set back to the previous frame's camera.
+Checks in the CSV (work/measure/<scen>.video.csv, new columns field,layers_ok,cut,cam_dx,cam_dy,
+  zero_diff_px,prev_cmp_px,prev_bad_px,build_ms): (a) layers at offset 0 == real picture;
+  (b) B shifted to the previous camera == previous real picture where it showed plane B.
+  Summary lines [VAY-VIDEO] layers / camera-moving at exit. vay_measure.sh now saves the run
+  output to work/measure/<scen>.run.txt and prints the summary at the end.
+  (First 5.2 run used the old file: the copy to the device delivered the stale 5.1 version.
+   Re-sent and verified on the device: 17,501 bytes, compiles clean with -Wall -Wextra.
+   Lesson: after sending a file, check its size/content ON the device before building.)
+Step 5.2 RESULT run 1 (worldmap): layers build 0.61 ms avg / 1.68 ms max per frame. Check (a)
+  exact on every frame that could be built; its 407 "fails" have 0 diff px = display-off rows
+  (boot / loading black, 8645-8700) -> not eligible, correct fallback. Margins: 0 missing edge px.
+  Moves: 175 x (0,+1) walking down, 80 x (+1,0) walking right (cam_dx/dy = screen px).
+  Check (b): 230 of 255 moving frames exact; 25 frames with 82-1634 bad px (of ~43k compared),
+  PERIODIC: every 16 frames walking right (9319, 9335, 9351, 9367), every 7/9 frames walking down
+  (9512, 9519, 9528, ...) = tile column/row boundary. So the game changes visible plane B content
+  at tile-step times (streaming into visible area? animated/priority tiles?). Unknown yet.
+  Diagnosis build: CSV bbox columns bad_x0,bad_y0,bad_x1,bad_y1 + VAY_VIDEO_DUMP=dir writes
+  PPMs for the first 8 failing frames (previous real / ours / diff magenta / latest real);
+  vay_measure.sh sets it to work/measure/<scen>.video-dump.
+Step 5.2 run 2 (bbox + dumps; dumps were spent on BIOS-screen animation, now moving frames only):
+  Map view = x 16-223, y 8-215 (plane A border + window cover the rest of plane B).
+  (1) TRAILING EDGE: walking right, bad px exactly column x=16; walking down, exactly row y=8.
+      The game reloads the HIDDEN plane-B strips (under border/panel) with new map, so shifting
+      back one px showed new map at the edge. FIX: layer pixels not shown as plane B now but shown
+      as plane B one frame ago (same world point) take the previous frame's plane-B byte
+      (s_pb/s_psrc) = WotES "map memory" idea, 1 frame deep. Counter "hidden px from the
+      previous frame" in the summary.
+  (2) ANIMATED TILES: still camera, a 16x~30 px spot (x 208-223, y 41-70) changes every 16
+      frames; walking down a growing area on the right changes on the same 16-frame beat
+      = map animation (water?). Real picture changes; not an error.
+  (3) 8713-8719 = fade-in (whole picture) -> palette change, not an error.
+Step 5.2 run 3 (edge fix): camera-moving frames 255, previous-camera check exact in 244; the 11
+  left are exactly every 16 frames (9512 + 16k) = WATER ANIMATION (picture check-9624.png in
+  work/measure: magenta = the lake's wave tiles only). Edge px without a source 0; 58,643 hidden
+  px taken from the previous frame. Build 0.61 ms avg / 1.75 max. => STEP 5.2 DONE: field layers
+  are exact and slide back to the previous camera exactly (except real tile animation).
+Next: step 5.3 = present loop in game/presentation.c (vsync off, PresentationClock at the display
+  rate, phase per picture, present_layers(): 6 layer textures uploaded once per game frame, map
+  layers at offset D*(1-p), nearest filter, 4x-safe), non-field pictures = the game's own picture.
+  Sprites still static in 5.3 (party fine; NPCs will hop 1 px per frame) -> 5.4 NPC glide.
+
+## Phase 5 step 5.3 (Nov 30): first 240 Hz build (present loop)
+game/vay_video.{c,h}: production mode vay_video_install(m, layers) (windowed default on;
+  VAY_HIGH_REFRESH=0 = off): observer + layers every frame, no re-render/CSV unless
+  VAY_VIDEO_CHECK. Presenter API vay_video_layers(phase, VayLayer[6]) -> B0 (clip = map view
+  bbox of plane-B pixels, x 16-223 y 8-215), A0, S0, B2 (clip), A2, S2; map at
+  -8 + D*(1-p) / -8 + Dy*(1-p); empty A/sprite layers skipped. Version = serial*8+slot.
+game/presentation.c: present_layered() before the ordinary path when high_refresh && running &&
+  UI closed && no HD internal scale && nearest filter && display >= 70 Hz && layers available.
+  frame_pacer deadline = guest start; PresentationClock (retro_presentation pacing.h) at the
+  display rate (SDL display mode, VAY_DISPLAY_RATE overrides) gives (at, phase) per picture;
+  draw layers (textures per slot, upload only on version change, SDL_RenderCopyF at logical
+  coords, nearest), park until `at`, present (renderer has no vsync, as before). Overdue
+  pictures dropped (never a burst). Non-field frames: ordinary path unchanged.
+  Stats: VAY_PRESENT_LOG=1 prints every 1200 pictures + a summary at exit: display Hz, layered
+  frames, pictures, dropped, late>1ms, GAME STEP avg/max (time between returning from the
+  present loop and the next frame ready). Single-thread like WotES: the game step has to fit
+  in the last display period (~4.2 ms at 240 Hz) -> if step max > ~4 ms, next = present thread
+  (FF1 lessons step A).
+Known in this build: NPC sprites still hop 1 px per frame (step 5.4 glide); party is fine.
+All 3 files verified on the device (sizes) and syntax-checked -Wall -Wextra: clean.
+Step 5.3 RESULT (user, world map walking, 240.00 Hz display): looked UNEVEN / a little blurry in
+  motion. Stats: game step avg 8.6 ms (max 12-23 ms) vs the ~4.2 ms single-thread window ->
+  3504 of ~22.6k pictures dropped (~15%), 4890 late >1 ms (max 4.35 ms). 5639 layered frames,
+  4523 fallback frames. Cause = timing, not layers.
+Step 5.3b: game frame on the engine worker thread (engine_worker.h, genesis_worker_start/join):
+  per iteration: start frame N on the worker -> present frame N-1 (layers or a pixel copy) on the
+  main thread over its whole interval -> join -> post-frame work (motion, vay_video layers, audio,
+  backup) -> copy pixels for the next iteration. Observer writes only s_f during the job; layers /
+  copy are main-thread only. Off when headless, QA debugger, HD internal scale, or
+  VAY_GAME_THREAD=0. Menu/pause = ordinary live path. Adds ~1 frame of display latency.
+  Picture waits now genesis_host_wait_until (precise, short final spin) instead of park_until.
+Step 5.3b RESULT (user, MangoHud): 240 FPS, frametime flat 4.2 ms (min 2.5 max 5.8); dropped 27 of
+  48,861 pictures, late>1ms 96. Threading fixed the pacing. User: world map OK (hard to judge,
+  eye strain); TOWN: NPCs out of sync with the gliding map (expected, 5.4); town FENCES (fine
+  1-px checker mesh) "flash" when scrolling, like the Ninja Gaiden 1-1 fence -> eye discomfort.
+Step 5.3c: dither blending (WotES method) in vay_video.c: ABAB colour runs (4+ px) continuing on
+  a neighbouring row -> A/B average colour, on B0/B2/S0/S2 (map + sprites, not the panel), after
+  the exactness checks. VAY_DITHER_BLEND=0 = off. Exit line "[VAY-VIDEO] dither blending: N px
+  per layered frame". Only field (layered) frames; battles/60 Hz path unchanged.
+Step 5.3c RESULT (user): fences BETTER with dither blending.
+User: dashing looks "pretty blurry", FF1 Origins' dash does not. Measured (play1.mot, frames
+  5408-5471): dash camera = perfectly even 4 px EVERY frame (dv 4,4,4,...), no stop-go. At 240 Hz
+  that is exactly 1 native px per picture = even. At the user's ~4.6x window that is ~18 screen
+  px per 1/60 s = ~1100 px/s; eye-tracking hold blur ~4.6 screen px per 240 Hz picture. FF1's run
+  is ~2 px/step (half the speed) -> half the blur. So: not a camera/pacing bug; Vay's dash is fast.
+  Options: (1) Easy-on-the-Eyes switch "calmer dash" (find the game's dash speed: 4 -> 3 or 2 px
+  per frame; game-side RAM/code, measure first) -- Phase 6; (2) the monitor's backlight strobing
+  (ULMB/ELMB/"MPRT") if it has one; (3) in towns, NPCs hopping 4 px per frame against the gliding
+  map add doubled images while dashing -> fixed by 5.4 NPC glide.
+Step 5.4 (Nov 30): SPRITE GLIDE in vay_video.c. SAT walk (link order) per field frame; each
+  sprite matched with the previous frame's (same SAT entry + size within 8 px of the map-carried
+  position, else same tiles/palette nearest); offset = (old screen pos - new) * (1-p). Party = 0,
+  standing NPCs = map offset, walking NPCs = own step + map. Sprites with equal offsets share a
+  group layer (max 8 groups x low/high, bbox only), groups ordered back->front by frontmost SAT
+  entry; front sprite's pixel removed from every sprite layer drawn above it (WotES rule); only
+  pixels the real frame shows as sprite. check_groups(): composed at offset 0 must equal the real
+  picture, else still S0/S2 that frame. Dither blending also on group layers.
+  VayLayer slots now 20 (0 B0, 1 A0, 2 B2, 3 A2, 4+2g+pass sprites). VAY_SPRITE_GLIDE=0 = off.
+  Exit line: "[VAY-VIDEO] sprite glide: N frames, F fell back, M sprites moved on their own, U
+  unmatched". Simple per-frame linear glide; if town NPCs turn out to hop (move every few frames)
+  -> FF1-style period glide later.
+Next after 5.4: CALMER DASH switch (user agreed). Measure: motion log with --motion-ram while
+  walking then dashing -> find the dash speed (4 vs 1 px per frame) / dash flag in Main RAM ->
+  confirm in MAINPRG.TSK code -> Mods switch (Normal / 3 px / 2 px).
+Step 5.4 RESULT (user): few moving NPCs in that town; the one walking NPC "seemed fine".
+CALMER DASH, measurement setup: dash = PS Square = SDL X = Genesis A (0x40), held with a
+  direction. vay_motion.c: VAY_MOTION_FROM=N (no records before frame N, keeps RAM logs small).
+  vay_measure.sh scenario "dash": jgenesis save -> world map, walk right 9000+120, dash right
+  (0x48) 9200+120, walk down 9400+120, dash down (0x42) 9600+120; RAM per frame from 8900
+  (~66 MB). tools/vay_dash.py LOG: classifies frames by camera step (1 walk / 4 dash) and lists
+  RAM bytes/words constant-while-walking vs different-constant-while-dashing + bytes == step.
+CALMER DASH, measured (dash.mot; dash right was blocked at 9083, dash down 11 frames then battle):
+  $FFEE7A/7B = dash held (Square/A), set even when standing. Step start routine per direction
+  ($FF37C2 dir 1, $FF383C dir 2, $FF3892 dir 3, $FF38EE dir 4): move.w #dir,$EA10.w;
+  tst.w $EE7A.w; bne.w $FF391A; walk: move.w #$10,$EA12.w (frames left), move.l #$1000,$F306.w,
+  move.l #$10000,$F30A.w (16.16 px per frame), rts. Dash at $FF391A: #4 / #$4000 / #$40000, rts.
+  Every step = 16 px (walk 16 x 1, dash 4 x 4). The game moves in the start frame already
+  (EA12 shows 15 / 3 at its end), so a post-hoc RAM rewrite would leave a 4 px first frame
+  (judder). => patch the three immediates instead: 8 frames x 2 px (only even choice between 1 and
+  4 that divides 16).
+  Engine: RAM code is checked against CURRENT bytes on every execution (catalog_lookup.h; immutable
+  leases only for qualified code, "Immutable code lease reuses=0"), entries = single instructions.
+  tools/vay_generate.py: static image vay_mainprg_calmdash ($FF391A, 24 bytes patched, roots =
+  the 3 instructions; dies if the disc bytes differ). game/vay_mods.c: between frames, if
+  $FF391A holds exactly the original 24 bytes -> write the calm bytes (VAY_CALM_DASH=0 restores
+  the original). Default ON. Exit line [VAY-MODS]. Needs generate + build.
+CALMER DASH RESULT (user, Nov 30): "way better"; ran around the world map, into a cave, through
+  doors, into NPCs -- no stops, no grid problems.
+F1 MENU SWITCHES (Nov 30): settings struct (presentation_ui.h) + vay-settings.ini keys high_refresh,
+  dither_blend, sprite_glide, calm_dash (default 1). Menu rows via the existing extra_items
+  mechanism (presentation.c vay_items): Video -> "High refresh rate (map screens)"; Easy on the
+  Eyes -> "Smooth fine patterns", "Smooth character motion", "Calmer dash". Changes apply live
+  (vay_video_set_options, vay_mods_set_calm_dash; all main thread between frames) and save at once.
+  Env vars VAY_HIGH_REFRESH / VAY_DITHER_BLEND / VAY_SPRITE_GLIDE / VAY_CALM_DASH override at startup
+  (tests). Windowed runs always install the layer observer; the switch decides if layers are built.
+  Edited directly on the device (no transfer step), all 5 files -Wall -Wextra clean.
+BATTLE MEASUREMENT (user play, battle1.mot, Nov 30): battles 2499-5191 and 5557-6947 (256 px):
+  ~16 new pictures/s, NO scrolling, no sprite sliding (only 3 jumps of 8-32 px = cursor/effects
+  appearing), mild palette changes. Strips (battle-strips.png): static scene; actions = drawings
+  swapped/popping in (spell sparkle, weapon swing, menus). => nothing to glide; battles stay at the
+  game's own pictures (user OK).
+Battle/movie/menu pictures now REPEATED at the display rate when high refresh is on (presentation.c,
+  ordinary path after the deadline present): steady display-rate signal everywhere, so a VRR
+  (FreeSync/G-Sync) monitor does not swing 240 <-> 60 Hz between maps and battles (possible VRR
+  brightness flicker). Exit line counts "repeated pictures". MangoHud should now read ~240 in battles.
+Repeat fix: user saw 299 FPS / 3.3 ms in battle + title = 5 presents per frame (deadline present
+  + 4 clock slots, slots not aligned to the deadline). Now the repeat path uses ONLY the display
+  clock slots (like the layered path): ~4 per frame at 240 Hz.
+
+## Wishlist 1: RANDOM ENCOUNTERS (Nov 30) -- measuring
+No encounter/config text in MAINPRG (only the BIOS "OPTION (or MEMORY)" format message).
+From dash.mot (8 steps + 1 battle): step starts = $EA12 rising (17 starts incl. blocked steps that
+  don't move). $FFEE72 (long) = pointer to the party's MAP CELL (move.l a0,$EE72.w at $FF37EC;
+  +2 per cell sideways, +$120 per row = 144 cells x 2 B), NOT an encounter counter. $FFEE62 = map
+  tile/attribute under the party ($00BB, $2000, $20DF ...). One battle is not enough to see the rule.
+No 68000 disassembler available (pip blocked on the device; no capstone/binutils m68k).
+VAY_RAMLOG=file (vay_motion.c): Main RAM $FFE600-$FFFFFF (variables; MAINPRG ends $FFE800) every
+  frame, header VAYRAM1 + start/len, records u32 frame, u16 width, u16 0, 6656 B. For a user-play
+  recording with several battles.
+encounters1.ram (user play, 11,741 frames, 5 random battles at 2151/3091/4163/6354/8093 + title/file
+  screens; 119 step starts): FINDINGS
+  - $FFEE5E (long 16.16) = DISTANCE walked: += $F30E each moving frame ($1000 grass; more in the
+    cave: +2/step); routine $FF0818 streams map tiles when its whole part changes (jump table on
+    $EE5E&7, VDP commands). Reset on area change. NOT the encounter meter.
+  - $FFEEB4 = generic lock (st/clr all over the program), not a marker.
+  - BATTLE START = 22 frames after the trigger step starts (~6 after it ends): field object table
+    $FFEA14-$FFEB91 cleared, $FFEEA4.w 0 -> 1 ("busy": step input at $FF3710 tests it).
+    Writers of $EEA4=1: $FFA2F0 (inside a routine at $FFA270.. that also does clr.w $EE60 at
+    $FFA2E8, sets up VDP; looks like the battle/scene start, no direct jsr/jmp callers found ->
+    reached via bsr or a table) and a tiny subroutine at $FFD90C (move.w #1,$EEA4.w; rts).
+  - No variable is equal at all 5 trigger steps and rare elsewhere at lags 0-15, no fast RNG in
+    $E600+ -> the decision is probably RNG-on-demand vs a terrain rate.
+  NEXT: a small 68000 disassembler (python, for MAINPRG; pip is blocked) to read the step-end code
+  path into the battle start, find the RNG + rate, then design Normal/Half.
+RANDOM ENCOUNTERS -- FOUND via the user's copy of the romhacking.net hack "Vay: Battle rate
+  reduction" v1.1 (insane, 2022; ~/Projects/vay_battle_rate_reduction_11, read as data only, its
+  python patcher not run). Every patch = 4 bytes at 2048-image offset $48012C = MAINPRG.TSK
+  +$912C = RAM $FF932C: 33C0 00FF -> E?48 31C0 (lsl.w #1..#5,d0 ; move.w d0,$93F8.w).
+  Code: $FF931A tst.w $FF93F8; bne (counter running) ; move.w d0,d1 ; add.w d0,d0 ; bsr $FF7152
+  (random) ; add.w d1,d0 ; $FF932C move.w d0,$00FF93F8 (refill). $FF93F4 subq.w #1,$FF93F8 per
+  step; $FF0312 initial 16. Verified in dash.mot: 15,14..0 one per step, battle at 0 (9610 ->
+  battle 9636), refilled to 14. ($FF93F8 is inside MAINPRG's area, outside VAY_RAMLOG's range.)
+IMPLEMENTED: generator images vay_mainprg_encounter_store ($FF932E 31C0 93F8) + _half/_quarter/
+  _eighth ($FF932C E348/E548/E748). game/vay_mods.c: setting 0..3 -> writes the 4 bytes between
+  frames (only if the 6 bytes are a known variant), scales the running countdown by the same
+  ratio on a change. F1 menu: Gameplay -> "Random encounters" Normal/Half/Quarter/Eighth (default
+  Normal), saved as encounters= in vay-settings.ini; VAY_ENCOUNTERS=0..3 overrides. Needs
+  generate + build.
+RANDOM ENCOUNTERS RESULT (user, Nov 30): "seemed perfect", switched levels in game repeatedly, works.
+
+## Wishlist 2: BATTLE FAST-FORWARD (Nov 30) -- design
+User choices (Nov 30): sped-up sound; turned on from the menu (Battle speed Normal/2x/3x/4x).
+Battle detection: width 256 + h-scroll mode 2 (cell). worldmap.video.csv: only the battle
+  (9701-11000) has it; BIOS/movie/title/file screens are 256 + full scroll. (Recheck bosses.)
+IMPLEMENTED (worker-thread mode only):
+  standalone.c: after each frame, battle && speed>1 -> fast-forward GROUPS: the first frame of a
+    group is shown (presentation "fast" = one picture, no repeat slots), then frames run back to
+    back without pictures until count == speed or now + 1.25 x avg frame cost >= the pacer's
+    next deadline (adaptive: the CPU-bound max is used, never a stall). Avg frame cost learned
+    from picture-less frames.
+  game/vay_ff.c: -Wl,--wrap=audio_flush (CMakeLists target_link_options). While a battle is
+    fast-forwarded every flushed frame of sound is collected; at the end of a group the k frames
+    are averaged in groups of k samples (FM stereo + PSG-rate stream incl. PCM/CDDA) and played
+    as ONE frame -> k x tempo/pitch, device fed exactly one frame per shown frame. Exit line
+    [VAY-FF] frames in / out (= average speed). (Release builds use LTO: check --wrap still works.)
+  presentation.c: setting battle_speed 1..4 (default 1), menu Gameplay -> "Battle speed",
+    VAY_BATTLE_SPEED override, set_fast / next_deadline / frame_ticks accessors.
+FF TEST 1 (user): game stopped right after setting 2x; audioFaults=16 (= FAULT_MIX), only 1 frame
+  collected. Cause: wrapping audio_flush and NOT calling it skipped the Sega CD mixer's extra
+  source (it consumes each frame's CD/PCM sample window inside audio_flush) -> next frame mix
+  error -> finish_frame failed -> stop. FIX: audio_flush now always runs; vay_ff.c wraps the DRC
+  bridge pushes instead (rab_try_push_prepared / rab_push, defined in recomp_audio.c = separate
+  object, so --wrap applies): during fast-forward the finished frames are collected, a commit
+  averages k frames into one, and that block is pushed at the next push call (inside the device
+  lock). CMake: -Wl,--wrap=rab_push,--wrap=rab_try_push_prepared.
+FF TEST 2 (user): "everything seemed great", several multipliers, battles faster. Wishlist 2 DONE.

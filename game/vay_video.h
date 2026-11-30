@@ -1,0 +1,35 @@
+/* Vay presentation adapter (Phase 5, 240 Hz).
+ * Reads each finished scanline through the engine's video observer (machine.h)
+ * and the VDP state after the frame; never changes the machine. Field frames
+ * (320 px map screens) become layers the presenter places at fractional
+ * positions for the in-between pictures. */
+#ifndef VAY_VIDEO_H
+#define VAY_VIDEO_H
+#include <stdint.h>
+#include "machine.h"
+/* layers: 1 = build field layers for high refresh. VAY_VIDEO_CHECK=file.csv
+ * additionally turns the self-checks on (one CSV row per frame).
+ * Returns 1 = ok (also when nothing is enabled). */
+int  vay_video_install(SegaCDMachine *m, int layers);
+void vay_video_frame(const SegaCDMachine *m);   /* call after each completed frame */
+void vay_video_close(void);                     /* prints the check summary */
+/* Runtime switches (main thread, between frames): build layers, dither blending, sprite glide. */
+void vay_video_set_options(int layers, int dither, int glide);
+
+/* One layer of a picture, back to front. Pixels are ARGB, alpha 0 =
+ * transparent; they stay unchanged while (slot, version) is unchanged.
+ * x/y = top-left in native screen pixels (fractional); clip_w <= 0 = none. */
+#define VAY_LAYER_SLOTS 20                  /* map/panel 4 + sprite groups 8 x 2 */
+typedef struct VayLayer {
+    const uint32_t *pixels;
+    int width, height, stride;          /* stride in pixels */
+    unsigned slot;
+    uint64_t version;
+    float x, y;
+    int clip_x, clip_y, clip_w, clip_h;
+} VayLayer;
+/* Layers of the latest frame for the picture at phase 0 (previous camera)
+ * .. 1 (latest camera). Returns the count, or 0 = present the game's own
+ * picture (not a field frame, a cut, a failed check, ...). */
+int vay_video_layers(double phase, VayLayer *out, int max, int width, int height);
+#endif

@@ -1,0 +1,16 @@
+# Owned inputs: never commit
+*.bin
+*.cue
+*.sgcd
+*.brm
+*.sav
+*.ramc
+Vay (USA)/
+# Generated / local
+work/
+build/
+_to_delete/
+tools/__pycache__/
+# Reference clones (SonicCDRecomp holds the pinned engine for now; becomes a submodule later)
+SonicCDRecomp/
+segagenesisrecomp/

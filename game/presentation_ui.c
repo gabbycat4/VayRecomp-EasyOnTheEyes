@@ -1,4 +1,6 @@
 #include "presentation_ui.h"
+#include <stdio.h>
+#include "common/recomp_runtime_ui_internal.h"   /* status line (set_status) */
 
 #include <stdlib.h>
 #include <string.h>
@@ -236,6 +238,14 @@ int segacd_presentation_ui_wants_text_input(const SegaCDPresentationUI *ui) {
 
 void segacd_presentation_ui_open(SegaCDPresentationUI *ui) {
     if (ui) recomp_runtime_ui_open(ui->runtime);
+}
+
+/* recomp-ui (pinned b9ef2f5) has no public setter for its status line; it is
+ * the field its own "Done"/"Applied" notes use. Re-check after a recomp-ui bump. */
+void segacd_presentation_ui_set_status(SegaCDPresentationUI *ui, const char *text) {
+    if (!ui || !ui->runtime || !text) return;
+    snprintf(ui->runtime->status, sizeof ui->runtime->status, "%s", text);
+    ui->runtime->status_frames = 600;   /* counted in drawn menu pictures: a few seconds */
 }
 
 void segacd_presentation_ui_close(SegaCDPresentationUI *ui) {

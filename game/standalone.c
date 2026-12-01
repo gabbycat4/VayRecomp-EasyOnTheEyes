@@ -326,9 +326,12 @@ int main(int argc,char **argv)
     }
     vay_mods_init();
     while(!quit&&(!frame_limit||machine.frames<frame_limit)) {
-        {   /* a finished save-state write (vay_slots.c); Step 4 shows it in the window */
+        {   /* a finished save-state write (vay_slots.c): "State N saved" / "Could not save" */
             char note[160];
-            if(vay_slots_poll(note,sizeof note))fprintf(stderr,"[VAY-SLOTS] %s\n",note);
+            if(vay_slots_poll(note,sizeof note)) {
+                fprintf(stderr,"[VAY-SLOTS] %s\n",note);
+                segacd_presentation_state_message(presentation,note,0);
+            }
         }
         if(backup_writer&&!genesis_persist_poll(backup_writer)) {
             fprintf(stderr,"Backup write failed; previous save retained\n");exit_code=4;break;
@@ -343,6 +346,26 @@ int main(int argc,char **argv)
         }
         segacd_debug_poll(debug);
         if(quit||segacd_debug_quit_requested(debug))break;
+        {   /* F1 Save State / Load State. Safe point: the previous frame (and its sound)
+             * is finished and the worker is joined; nothing runs until the next frame. */
+            int slot=0,req=segacd_presentation_take_state_request(presentation,&slot);
+            if(req) {
+                char note[160];
+                if(req==1) {
+                    VaySlotResult r=vay_slots_save(&machine,slot);
+                    vay_slots_message(r,slot,1,note,sizeof note);
+                    segacd_presentation_state_message(presentation,note,0);
+                } else {
+                    if(ff_in){vay_ff_audio_accumulate(0);ff_in=0;ff_count=0;}   /* end a fast-forward group */
+                    ff_group_done=1;
+                    VaySlotResult r=vay_slots_load(&machine,slot);
+                    vay_slots_message(r,slot,0,note,sizeof note);
+                    if(r==VAY_SLOT_OK)have_shown=0;     /* no picture from before the load */
+                    segacd_presentation_state_message(presentation,note,r==VAY_SLOT_OK);
+                }
+                fprintf(stderr,"[VAY-SLOTS] %s\n",note);
+            }
+        }
         int run=!segacd_presentation_is_open(presentation)&&
             (debug?segacd_debug_should_run_frame(debug):!paused);
         segacd_presentation_set_running(presentation,run);

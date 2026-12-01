@@ -34,6 +34,13 @@ uint64_t segacd_presentation_frame_ticks(const SegaCDPresentation *presentation)
 /* Nonzero when the HD internal-scale path is in use (needs the live machine pixels). */
 int segacd_presentation_hd_requested(const SegaCDPresentation *presentation);
 int segacd_presentation_is_open(const SegaCDPresentation *presentation);
+/* Save states (F1 > Save states). Returns 0 = nothing, 1 = Save State, 2 = Load State
+   was chosen; *slot = the slot. The host performs it at its safe point. */
+int segacd_presentation_take_state_request(SegaCDPresentation *presentation, int *slot);
+/* Result message: menu status line + window title for a few seconds. close_menu = 1
+   closes the menu (after a successful load) without passing the key to the game. */
+void segacd_presentation_state_message(SegaCDPresentation *presentation,
+                                       const char *text, int close_menu);
 /* Poll once per frame before sampling game controls. */
 int segacd_presentation_blocks_game_input(
     SegaCDPresentation *presentation);

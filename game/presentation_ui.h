@@ -28,6 +28,7 @@ typedef struct SegaCDPresentationSettings {
     int calm_dash;        /* dash 2 px per frame instead of 4 */
     int encounters;       /* random encounters: 0 Normal, 1 Half, 2 Quarter, 3 Eighth */
     int battle_speed;     /* battle fast-forward: 1 normal .. 4 */
+    int state_slot;       /* save-state slot 1..9 */
 } SegaCDPresentationSettings;
 
 typedef struct SegaCDPresentationUICallbacks {
@@ -74,6 +75,8 @@ int segacd_presentation_ui_is_open(const SegaCDPresentationUI *ui);
 int segacd_presentation_ui_wants_text_input(const SegaCDPresentationUI *ui);
 void segacd_presentation_ui_open(SegaCDPresentationUI *ui);
 void segacd_presentation_ui_close(SegaCDPresentationUI *ui);
+/* Show a short message in the menu's status line (bottom right) for a few seconds. */
+void segacd_presentation_ui_set_status(SegaCDPresentationUI *ui, const char *text);
 
 /* Returns nonzero when the menu consumed this mapped input. While open, all
    mapped inputs are consumed, so the host must not forward game controls. */

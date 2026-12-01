@@ -5,6 +5,7 @@
 
 #include "presentation_ui.h"
 #include "vay_video.h"
+#include "vay_slots.h"
 #include "vay_mods.h"
 #include "vay_limits.h"
 #include "audio.h"
@@ -57,6 +58,8 @@ struct SegaCDPresentation {
     int high_refresh;                         /* VAY_HIGH_REFRESH=0 turns it off */
     int fast;                                 /* battle fast-forward: one picture per shown frame */
     int hr_log;                               /* VAY_PRESENT_LOG=1 */
+    int state_request, state_request_slot;    /* F1 Save/Load State, taken by standalone.c */
+    Uint32 title_until;                       /* window title shows a message until then */
     PresentationClock clock;
     SDL_Texture *lay_tex[VAY_LAYER_SLOTS];
     int lay_tw[VAY_LAYER_SLOTS], lay_th[VAY_LAYER_SLOTS];
@@ -121,6 +124,8 @@ static void load_one_setting(char *line, SegaCDPresentationSettings *settings) {
         settings->encounters = clamp_value((int)value, 0, 3);
     else if (strcmp(line, "battle_speed") == 0)
         settings->battle_speed = clamp_value((int)value, 1, 4);
+    else if (strcmp(line, "state_slot") == 0)
+        settings->state_slot = clamp_value((int)value, 1, VAY_SLOTS);
 }
 
 static void load_settings(const char *path,
@@ -171,7 +176,8 @@ static int save_settings(SegaCDPresentation *presentation) {
     static const char format[] =
         "fullscreen=%d\nwindow_scale=%d\nlinear_filter=%d\n"
         "audio_enabled=%d\nvolume=%d\nview_mode=%d\ninternal_scale=%d\n"
-        "high_refresh=%d\ndither_blend=%d\nsprite_glide=%d\ncalm_dash=%d\nencounters=%d\nbattle_speed=%d\n";
+        "high_refresh=%d\ndither_blend=%d\nsprite_glide=%d\ncalm_dash=%d\nencounters=%d\nbattle_speed=%d\n"
+        "state_slot=%d\n";
     char contents[384];
     int content_length;
     if (!presentation || !presentation->settings_path) return 0;
@@ -188,7 +194,8 @@ static int save_settings(SegaCDPresentation *presentation) {
                               presentation->settings.sprite_glide,
                               presentation->settings.calm_dash,
                               presentation->settings.encounters,
-                              presentation->settings.battle_speed);
+                              presentation->settings.battle_speed,
+                              presentation->settings.state_slot);
     if (content_length < 0 || (size_t)content_length >= sizeof(contents)) {
         return 0;
     }
@@ -382,7 +389,17 @@ static int game_inputs_held(const SegaCDPresentation *presentation) {
 /* Vay switches (F1 menu). Environment variables still win at startup for tests. */
 static const char *const vay_encounter_names[] = {"Normal", "Half", "Quarter", "Eighth"};
 static const char *const vay_speed_names[] = {"Normal", "2x", "3x", "4x"};
+static const char *const vay_slot_names[] = {"1", "2", "3", "4", "5", "6", "7", "8", "9"};
 static const RecompRuntimeUiItem vay_items[] = {
+    {"vay.state_slot", "Save states", "State slot",
+     "Which of the 9 save-state slots Save State and Load State use. States work only with this version of the game; your in-game saves are never changed by them.",
+     RECOMP_RUNTIME_UI_CHOICE, 1, VAY_SLOTS, 1, vay_slot_names, VAY_SLOTS, NULL},
+    {RECOMP_RUNTIME_UI_KEY_SAVE_STATE, "Save states", "Save State",
+     "Save the game exactly as it is now into the chosen slot (replaces what was there).",
+     RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, NULL, 0, NULL},
+    {RECOMP_RUNTIME_UI_KEY_LOAD_STATE, "Save states", "Load State",
+     "Continue from the state in the chosen slot. Your in-game saves stay as they are now.",
+     RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, NULL, 0, NULL},
     {"vay.battle_speed", "Gameplay", "Battle speed",
      "Battles run faster (sound too, at a higher pitch). Everywhere else runs at normal speed. If the computer can't keep up, you get the fastest speed it can manage.",
      RECOMP_RUNTIME_UI_CHOICE, 1, 4, 1, vay_speed_names, 4, NULL},
@@ -410,6 +427,7 @@ static int *vay_setting(SegaCDPresentation *p, const RecompRuntimeUiItem *item) 
     if (!strcmp(item->key, "vay.calm_dash")) return &p->settings.calm_dash;
     if (!strcmp(item->key, "vay.encounters")) return &p->settings.encounters;
     if (!strcmp(item->key, "vay.battle_speed")) return &p->settings.battle_speed;
+    if (!strcmp(item->key, "vay.state_slot")) return &p->settings.state_slot;
     return NULL;
 }
 static void vay_apply_switches(SegaCDPresentation *p) {
@@ -428,13 +446,55 @@ static int vay_set_extra(void *context, const RecompRuntimeUiItem *item, int val
     SegaCDPresentation *p = (SegaCDPresentation *)context;
     int *v = vay_setting(p, item);
     if (!v) return 0;
-    *v = !strcmp(item->key, "vay.encounters") ? clamp_value(value, 0, 3) :
+    *v = !strcmp(item->key, "vay.state_slot") ? clamp_value(value, 1, VAY_SLOTS) :
+         !strcmp(item->key, "vay.encounters") ? clamp_value(value, 0, 3) :
          !strcmp(item->key, "vay.battle_speed") ? clamp_value(value, 1, 4) : (value ? 1 : 0);
     vay_apply_switches(p);
     if (!save_settings(p))
         fprintf(stderr, "Could not save Vay settings to %s\n", p->settings_path ? p->settings_path : "(none)");
     return 1;
 }
+/* Save State / Load State rows: queued here, performed by standalone.c at its safe point. */
+static int vay_run_action(void *context, const RecompRuntimeUiItem *item) {
+    SegaCDPresentation *p = (SegaCDPresentation *)context;
+    if (!p || !item || !item->key) return 0;
+    if (!strcmp(item->key, RECOMP_RUNTIME_UI_KEY_SAVE_STATE)) p->state_request = 1;
+    else if (!strcmp(item->key, RECOMP_RUNTIME_UI_KEY_LOAD_STATE)) p->state_request = 2;
+    else return 0;
+    p->state_request_slot = clamp_value(p->settings.state_slot, 1, VAY_SLOTS);
+    return 1;
+}
+static int vay_is_enabled(void *context, const RecompRuntimeUiItem *item) {
+    SegaCDPresentation *p = (SegaCDPresentation *)context;
+    if (p && item && item->key && !strcmp(item->key, RECOMP_RUNTIME_UI_KEY_LOAD_STATE))
+        return vay_slots_exists(clamp_value(p->settings.state_slot, 1, VAY_SLOTS));
+    return 1;
+}
+int segacd_presentation_take_state_request(SegaCDPresentation *p, int *slot) {
+    if (!p) return 0;
+    if (p->title_until && SDL_GetTicks() >= p->title_until) {   /* message time is over */
+        SDL_SetWindowTitle(p->window, "Vay");
+        p->title_until = 0;
+    }
+    int r = p->state_request;
+    if (r && slot) *slot = p->state_request_slot;
+    p->state_request = 0;
+    return r;
+}
+void segacd_presentation_state_message(SegaCDPresentation *p, const char *text, int close_menu) {
+    if (!p || !text) return;
+    char title[192];
+    snprintf(title, sizeof title, "Vay - %s", text);
+    SDL_SetWindowTitle(p->window, title);
+    p->title_until = SDL_GetTicks() + 4000;
+    if (!p->title_until) p->title_until = 1;
+    segacd_presentation_ui_set_status(p->ui, text);
+    if (close_menu && segacd_presentation_ui_is_open(p->ui)) {
+        segacd_presentation_ui_close(p->ui);
+        p->block_until_release = 1;          /* the Enter/button that chose Load stays with the menu */
+    }
+}
+
 static void vay_env_override(int *setting, const char *name) {
     const char *e = getenv(name);
     if (e && *e) *setting = *e != '0';
@@ -482,6 +542,7 @@ SegaCDPresentation *segacd_presentation_create(SDL_Window *window,
     presentation->settings.sprite_glide = 1;
     presentation->settings.calm_dash = 1;
     presentation->settings.battle_speed = 1;
+    presentation->settings.state_slot = 1;
     if (!presentation->settings_path) {
         free(presentation->timing);
         free(presentation);
@@ -526,6 +587,8 @@ SegaCDPresentation *segacd_presentation_create(SDL_Window *window,
     ui_config.callbacks.supported_view_modes = supported_view_modes;
     ui_config.callbacks.get_extra_value = vay_get_extra;
     ui_config.callbacks.set_extra_value = vay_set_extra;
+    ui_config.callbacks.run_extra_action = vay_run_action;
+    ui_config.callbacks.is_extra_enabled = vay_is_enabled;
     ui_config.extra_items = vay_items;
     ui_config.extra_item_count = sizeof vay_items / sizeof vay_items[0];
     ui_config.window_scale_max = 8;

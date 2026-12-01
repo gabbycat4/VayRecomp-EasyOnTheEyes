@@ -440,7 +440,8 @@ int main(int argc,char **argv)
         }
         if(game_worker&&run) {
             /* Keep frame N for the next iteration's pictures (the worker overwrites the machine). */
-            const uint32_t *px=segacd_machine_pixels(&machine);
+            const uint32_t *px=vay_video_soft_picture(machine.width,machine.height);   /* Soften busy floors */
+            if(!px)px=segacd_machine_pixels(&machine);
             if(px) {
                 shown_w=machine.width;shown_h=machine.height;
                 if(shown_h>GVDP_MAX_HEIGHT)shown_h=GVDP_MAX_HEIGHT;
@@ -451,8 +452,9 @@ int main(int argc,char **argv)
         if(!headless&&!(game_worker&&run)) {
             have_shown=0;     /* menu/pause: the ordinary path shows the live picture */
             unsigned width=machine.width,height=machine.height,pitch=GVDP_MAX_WIDTH*sizeof(uint32_t);
+            const uint32_t *soft=widescreen?NULL:vay_video_soft_picture(width,height);   /* Soften busy floors */
             const uint32_t *pixels=widescreen ?
-                segacd_widescreen_frame(widescreen,&width,&height,&pitch) : segacd_machine_pixels(&machine);
+                segacd_widescreen_frame(widescreen,&width,&height,&pitch) : soft ? soft : segacd_machine_pixels(&machine);
             segacd_presentation_native_jobs(presentation,pixels==&machine.pixels[0][0]);
             if(!pixels||!segacd_presentation_present(presentation,pixels,
                 (int)width,(int)height,(int)pitch)) {

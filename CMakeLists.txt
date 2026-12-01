@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(VayRecomp VERSION 0.0.1 LANGUAGES C CXX)
+project(VayRecomp VERSION 0.2.0 LANGUAGES C CXX)
 
 # Shared Sega CD engine: git submodule external/segacdrecomp (mstan/segacdrecomp,
 # pinned; tools/vay_engine_setup.sh). patches/segacdrecomp-probe.patch is applied in

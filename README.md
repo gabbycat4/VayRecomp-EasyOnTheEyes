@@ -3,7 +3,11 @@
 An unofficial **native Linux** version of **Vay** (Sega CD, Working Designs 1994), made with
 static recompilation: the game's own 68000 code is translated to native code, so there is no
 emulator interpreting it. On top of that it adds **240 Hz smooth scrolling** and a few
-**Easy on the Eyes** options.
+**Easy on the Eyes** options and **save states**.
+
+**Two ways to get it:** download the AppImage from
+[Releases](https://github.com/gabbycat4/VayRecomp-EasyOnTheEyes/releases), or build it
+yourself (below). Linux x86_64 only; there is no Windows version.
 
 **Bring your own game:** you need your own **Vay (USA)** disc rip (cue/bin) and your own
 **Sega CD (USA) Model 1 BIOS v1.10**. Nothing from the game or the BIOS is included.
@@ -13,7 +17,10 @@ emulator interpreting it. On top of that it adds **240 Hz smooth scrolling** and
 | | |
 |---|---|
 | **240 Hz map screens** | World map, towns and caves glide at your display's refresh rate (e.g. 4 pictures per game frame at 240 Hz): the map moves a quarter pixel at a time instead of jumping, people glide with it. Battles, movies and menus show the game's own pictures. |
+| **Save states** | 9 slots in the in-game menu: Save State / Load State, any time (also in battles, movies and cutscenes). Picture, music and voices continue exactly where they were. Loading a state never changes your in-game saves. States belong to one version of the game; your in-game saves are what carries over to a newer release. |
 | **Smooth fine patterns** | Fine checker patterns (fences, shading) are shown as their average colour so they don't flash while scrolling. |
+| **Soften busy floors** | Off, Light (default) or Strong. Floors made of tiny high-contrast dots (caves like Magmal, sand) are softened a little so they don't twinkle when you start walking. Backgrounds only: characters, text and the side panel stay sharp. Applies in battles too, so nothing switches on the way in or out. |
+| **Pixel-perfect size** | Every game pixel gets the same whole number of screen pixels (black borders where the screen isn't a multiple). Off by default. |
 | **Calmer dash** | Dashing moves 2 pixels per frame instead of 4: still twice walking speed, much easier to follow. Stays on the game's 16-pixel grid. |
 | **Random encounters** | Normal, Half, Quarter or Eighth. Takes effect from your next step. |
 | **Battle speed** | Normal, 2x, 3x or 4x: battles run faster (with sped-up sound); everything else at normal speed. |
@@ -21,7 +28,11 @@ emulator interpreting it. On top of that it adds **240 Hz smooth scrolling** and
 
 Every option is in the in-game menu (**F1** or **Esc**, or the controller's Back/Share
 button) and is saved. Normal settings leave the game exactly as it was; in-game saves are
-never touched by any option.
+never touched by any option or by loading a state.
+
+**Save states:** F1 > **Save states**: pick the **State slot** (1-9), then **Save State**
+or **Load State** (greyed out while the slot is empty). A load closes the menu and the game
+continues at once. A state made by another version is refused with a message.
 
 ## Playing
 
@@ -29,8 +40,9 @@ never touched by any option.
    folder and make it executable (`chmod +x`).
 2. Start it. The first time it asks for your **Sega CD BIOS** and your **Vay disc's `.cue`
    file**, checks the BIOS, and converts the disc once (it is remembered).
-3. Your settings, saves (`vay.brm`), the converted disc and a log live in `userdata/` next
-   to the AppImage.
+3. Your settings, saves (`vay.brm`), save states (`states/`), the converted disc and a log
+   live in `userdata/` next to the AppImage. To update, replace the AppImage and keep
+   `userdata/` (older save states are refused by a newer version; in-game saves carry over).
 
 Needs on your system: **SDL2**, **python3**, and **Zenity or KDialog** (the file picker).
 Keyboard: arrows, Z/X/C = A/B/C, Enter = Start. Controllers work (PlayStation: Square = A,
@@ -54,7 +66,11 @@ and [Final Fantasy I Origins](https://github.com/gabbycat4/FinalFantasy1OriginsE
 
 Played natively from boot through the opening, New Game prologue, the world map, towns,
 caves, the spider boss and up to the third party member; many battles at every battle
-speed; all options switched while playing. **Not tested yet:** the rest of the game and the
+speed; all options switched while playing. Save states: an automatic test saves, loads and
+replays the game at the BIOS screen, the opening movie, the title, loading from disc, the
+world map and a battle, and checks every frame (picture, both 68000s, Z80, VDP, CD drive,
+PCM, FM/PSG and the finished sound) is identical; also across a restart. Played: loading at
+the BIOS screen, world map, towns, caves, cutscenes, doors and battles at 4x. **Not tested yet:** the rest of the game and the
 ending. This is a strict recompiler: if the game reaches code that wasn't recompiled, it
 stops with a message instead of guessing. If that happens, please open an issue with the
 last lines of `userdata/logs/Vay.log` (and keep your save).
@@ -72,6 +88,7 @@ bash tools/vay_engine_patches.sh            # engine patches (save states, captu
 python3 tools/vay_generate.py capture    # runs the game interpreted to find its code
 python3 tools/vay_generate.py generate   # native code from your own disc + BIOS
 python3 tools/vay_generate.py build
+bash tools/vay_state_test.sh             # optional: save-state self-test (save/load/replay)
 bash tools/release/make_appimage.sh
 ```
 The engine patches in `patches/` are applied in `external/segacdrecomp`'s working tree,

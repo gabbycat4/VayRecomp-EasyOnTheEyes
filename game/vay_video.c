@@ -75,6 +75,7 @@ static uint32_t s_B0[LH * LW], s_B2[LH * LW];
 static uint32_t s_A0[VV_H * VV_W], s_A2[VV_H * VV_W], s_S0[VV_H * VV_W], s_S2[VV_H * VV_W];
 static int      s_lay_ok, s_lay_D, s_lay_Dy;  /* latest layers valid; camera move (screen px) */
 static int      s_layers_on;                  /* build layers (high refresh) */
+static int      s_soft_ok;                    /* soft_picture() result valid (Soften busy floors) */
 static int      s_layers_want = 1;            /* menu switch: high refresh on */
 static uint64_t s_lay_serial;                 /* version of the latest layers */
 static int      s_lay_w, s_lay_h, s_clip[4];  /* latest layers' picture size; map view rectangle */
@@ -454,6 +455,96 @@ static void blend_layers(int W, int H)
     ++s_dither_frames;
 }
 
+/* SOFTEN BUSY FLOORS (Dec 1, measured on the Magmal cave floor: 58% black with
+ * single brown/olive dots). Moving 1-px high-contrast detail twinkles (eye not yet
+ * following at the start of a walk) and crawls at non-whole scales. Each map pixel
+ * is pulled toward the mean of its 4 neighbours: light 35%, strong 60% (simulated
+ * shimmer 63% / 39% of the original). Always applied, also while standing, so
+ * nothing switches when a walk starts. Plane B layers only: sprites, the side
+ * panel (plane A/window) and battles/menus are untouched. VAY_SOFTEN=0/1/2. */
+static int s_soften = -1;
+static uint32_t s_soft_src[LH * LW];
+static void soften_layer(uint32_t *px, int W, int H, int stride, int alpha_layer, unsigned a)
+{
+    for (int y = 0; y < H; ++y) memcpy(&s_soft_src[(size_t)y * LW], px + (size_t)y * stride, (size_t)W * sizeof *px);
+    for (int y = 0; y < H; ++y) {
+        const uint32_t *r = &s_soft_src[(size_t)y * LW];
+        uint32_t *o = px + (size_t)y * stride;
+        for (int x = 0; x < W; ++x) {
+            uint32_t c = r[x];
+            if (alpha_layer && !c) continue;            /* transparent stays transparent */
+            uint32_t n4[4] = { x > 0 ? r[x - 1] : c, x + 1 < W ? r[x + 1] : c,
+                               y > 0 ? r[x - LW] : c, y + 1 < H ? r[x + LW] : c };
+            unsigned sr = 0, sg = 0, sb = 0;
+            for (int k = 0; k < 4; ++k) {
+                uint32_t n = (alpha_layer && !n4[k]) ? c : n4[k];   /* no bleed from empty pixels */
+                sr += (n >> 16) & 255u; sg += (n >> 8) & 255u; sb += n & 255u;
+            }
+            unsigned cr = (c >> 16) & 255u, cg = (c >> 8) & 255u, cb = c & 255u;
+            cr = (cr * (256u - a) + (sr / 4u) * a + 128u) >> 8;
+            cg = (cg * (256u - a) + (sg / 4u) * a + 128u) >> 8;
+            cb = (cb * (256u - a) + (sb / 4u) * a + 128u) >> 8;
+            o[x] = 0xFF000000u | cr << 16 | cg << 8 | cb;
+        }
+    }
+}
+static void soften_layers(int W, int H)
+{
+    if (s_soften < 0) {
+        const char *e = getenv("VAY_SOFTEN");
+        s_soften = e && *e ? (*e - '0' < 0 ? 0 : *e - '0' > 2 ? 2 : *e - '0') : 1;
+    }
+    if (!s_soften) return;
+    unsigned a = s_soften >= 2 ? 154u : 90u;            /* 0.60 / 0.35 of 256 */
+    soften_layer(s_B0, W + 2 * VM, H + 2 * VM, LW, 0, a);
+    soften_layer(s_B2, W + 2 * VM, H + 2 * VM, LW, 1, a);
+}
+void vay_video_set_soften(int level) { s_soften = level < 0 ? 0 : level > 2 ? 2 : level; }
+
+/* Same softening for pictures shown WITHOUT layers (Dec 1: user saw soft -> sharp ->
+ * soft at battle start/end: those effect frames and battles used the raw picture).
+ * Background pixels only, judged from the final VDP state's composition; a
+ * neighbour that is not background counts as the pixel itself (no bleeding of
+ * sprites or text into the background). Field frames (320 px) and battles
+ * (256 px + cell h-scroll); movies, title and menus stay as they are. */
+static uint32_t s_soft[GVDP_MAX_HEIGHT][GVDP_MAX_WIDTH];
+static unsigned s_soft_w, s_soft_h;
+static VVRows s_srows;
+static void soft_picture(const VVFrame *f)
+{
+    s_soft_ok = 0;
+    if (s_soften < 0) { const char *e = getenv("VAY_SOFTEN"); s_soften = e && *e ? (*e == '0' ? 0 : *e == '2' ? 2 : 1) : 1; }
+    if (!s_soften || f->bad || f->height > VV_H || f->height > GVDP_MAX_HEIGHT || f->width > VV_W) return;
+    const GVDP *v = &f->vdp;
+    int W = f->width, H = f->height;
+    if (!(W == 320 || (W == 256 && (v->reg[11] & 3u) == 2u))) return;
+    if (!capture_rows(v, W, H, &s_srows)) return;
+    unsigned a = s_soften >= 2 ? 154u : 90u;
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            uint32_t c = f->real[y][x];
+            if (s_srows.src[y][x] != 0) { s_soft[y][x] = c; continue; }
+            int nx[4] = {x - 1, x + 1, x, x}, ny[4] = {y, y, y - 1, y + 1};
+            unsigned sr = 0, sg = 0, sb = 0;
+            for (int k = 0; k < 4; ++k) {
+                uint32_t n = c;
+                if (nx[k] >= 0 && nx[k] < W && ny[k] >= 0 && ny[k] < H && s_srows.src[ny[k]][nx[k]] == 0)
+                    n = f->real[ny[k]][nx[k]];
+                sr += (n >> 16) & 255u; sg += (n >> 8) & 255u; sb += n & 255u;
+            }
+            unsigned cr = (c >> 16) & 255u, cg = (c >> 8) & 255u, cb = c & 255u;
+            cr = (cr * (256u - a) + (sr / 4u) * a + 128u) >> 8;
+            cg = (cg * (256u - a) + (sg / 4u) * a + 128u) >> 8;
+            cb = (cb * (256u - a) + (sb / 4u) * a + 128u) >> 8;
+            s_soft[y][x] = 0xFF000000u | cr << 16 | cg << 8 | cb;
+        }
+    s_soft_ok = 1; s_soft_w = (unsigned)W; s_soft_h = (unsigned)H;
+}
+const uint32_t *vay_video_soft_picture(unsigned width, unsigned height)
+{
+    return s_soft_ok && width == s_soft_w && height == s_soft_h ? &s_soft[0][0] : NULL;
+}
+
 /* Per frame: returns the extra CSV columns. */
 static void layers_frame(const VVFrame *f, unsigned mask, char *cols, size_t n, unsigned long long frame)
 {
@@ -503,6 +594,7 @@ static void layers_frame(const VVFrame *f, unsigned mask, char *cols, size_t n, 
                 ++s_g_frames; s_g_fail += dg != 0;
             } else s_pspr_ok = 0;
             if (ok) blend_layers(W, H);                     /* after the checks: exact layers first */
+            if (ok) soften_layers(W, H);                    /* after the fine-pattern blending */
         }
         ++s_l_frames; s_l_ok += ok; s_l_check_fail += !ok; s_l_cuts += cut;
         if (ok && !cut && (D || Dy)) { ++s_l_moving; s_l_prev_px += cmp; s_l_prev_bad += bad; s_l_prev_exact += bad == 0; }
@@ -590,7 +682,7 @@ void vay_video_frame(const SegaCDMachine *m)
 {
     VVFrame *f = s_f;
     if (!f) return;
-    if (!f->complete || f->bad || f->rows != f->height || f->height > VV_H) { ++s_skipped; f->complete = 0; s_lay_ok = 0; s_prev_ok = 0; s_pspr_ok = 0; s_glide_ok = 0; return; }
+    if (!f->complete || f->bad || f->rows != f->height || f->height > VV_H) { ++s_skipped; f->complete = 0; s_lay_ok = 0; s_prev_ok = 0; s_pspr_ok = 0; s_glide_ok = 0; s_soft_ok = 0; return; }
     f->complete = 0;
     const GVDP *v = &f->vdp;
     /* 1. which parts of the state changed mid-frame (vs. the final state) */
@@ -604,12 +696,13 @@ void vay_video_frame(const SegaCDMachine *m)
         mask |= b;
     }
     if (!s_csv && !s_layers_want) {                 /* high refresh switched off in the menu */
-        s_lay_ok = 0; s_prev_ok = 0; s_pspr_ok = 0; s_glide_ok = 0;
+        s_lay_ok = 0; s_prev_ok = 0; s_pspr_ok = 0; s_glide_ok = 0; s_soft_ok = 0;
         return;
     }
     if (!s_csv) {                                   /* production: layers only */
         char cols[192];
         layers_frame(f, mask, cols, sizeof cols, (unsigned long long)m->frames);
+        soft_picture(f);                            /* for pictures shown without layers */
         return;
     }
     /* 2. re-render the final-state copy and compare with the real picture */
@@ -628,6 +721,7 @@ void vay_video_frame(const SegaCDMachine *m)
     }
     char cols[192];
     layers_frame(f, mask, cols, sizeof cols, (unsigned long long)m->frames);
+    soft_picture(f);
     fprintf(s_csv, "%llu,%d,%d,%u,%u,%d,%u,%llu%s\n", (unsigned long long)m->frames, f->width, f->height,
             (unsigned)(v->reg[11] & 3u), mask, first, diff_rows, diff_px, cols);
     ++s_frames; s_exact += diff_px == 0; ++s_changed[mask & 15u]; s_raster_frames += mask != 0;
@@ -718,6 +812,6 @@ void vay_video_set_options(int layers, int dither, int glide)
 /* A save-state load (vay_state.c): no in-betweens, glide or previous-frame memory across it. */
 void vay_video_cut(void)
 {
-    s_lay_ok = 0; s_prev_ok = 0; s_pspr_ok = 0; s_glide_ok = 0;
+    s_lay_ok = 0; s_prev_ok = 0; s_pspr_ok = 0; s_glide_ok = 0; s_soft_ok = 0;
     if (s_f) { s_f->complete = 0; s_f->rows = 0; }
 }

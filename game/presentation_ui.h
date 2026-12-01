@@ -29,6 +29,8 @@ typedef struct SegaCDPresentationSettings {
     int encounters;       /* random encounters: 0 Normal, 1 Half, 2 Quarter, 3 Eighth */
     int battle_speed;     /* battle fast-forward: 1 normal .. 4 */
     int state_slot;       /* save-state slot 1..9 */
+    int pixel_perfect;    /* whole-number scale only (black borders), boolean */
+    int soften;           /* soften busy floors: 0 off, 1 light, 2 strong */
 } SegaCDPresentationSettings;
 
 typedef struct SegaCDPresentationUICallbacks {

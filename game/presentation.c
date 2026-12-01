@@ -124,6 +124,10 @@ static void load_one_setting(char *line, SegaCDPresentationSettings *settings) {
         settings->encounters = clamp_value((int)value, 0, 3);
     else if (strcmp(line, "battle_speed") == 0)
         settings->battle_speed = clamp_value((int)value, 1, 4);
+    else if (strcmp(line, "pixel_perfect") == 0)
+        settings->pixel_perfect = clamp_value((int)value, 0, 1);
+    else if (strcmp(line, "soften") == 0)
+        settings->soften = clamp_value((int)value, 0, 2);
     else if (strcmp(line, "state_slot") == 0)
         settings->state_slot = clamp_value((int)value, 1, VAY_SLOTS);
 }
@@ -177,7 +181,7 @@ static int save_settings(SegaCDPresentation *presentation) {
         "fullscreen=%d\nwindow_scale=%d\nlinear_filter=%d\n"
         "audio_enabled=%d\nvolume=%d\nview_mode=%d\ninternal_scale=%d\n"
         "high_refresh=%d\ndither_blend=%d\nsprite_glide=%d\ncalm_dash=%d\nencounters=%d\nbattle_speed=%d\n"
-        "state_slot=%d\n";
+        "state_slot=%d\npixel_perfect=%d\nsoften=%d\n";
     char contents[384];
     int content_length;
     if (!presentation || !presentation->settings_path) return 0;
@@ -195,7 +199,9 @@ static int save_settings(SegaCDPresentation *presentation) {
                               presentation->settings.calm_dash,
                               presentation->settings.encounters,
                               presentation->settings.battle_speed,
-                              presentation->settings.state_slot);
+                              presentation->settings.state_slot,
+                              presentation->settings.pixel_perfect,
+                              presentation->settings.soften);
     if (content_length < 0 || (size_t)content_length >= sizeof(contents)) {
         return 0;
     }
@@ -389,6 +395,7 @@ static int game_inputs_held(const SegaCDPresentation *presentation) {
 /* Vay switches (F1 menu). Environment variables still win at startup for tests. */
 static const char *const vay_encounter_names[] = {"Normal", "Half", "Quarter", "Eighth"};
 static const char *const vay_speed_names[] = {"Normal", "2x", "3x", "4x"};
+static const char *const vay_soften_names[] = {"Off", "Light", "Strong"};
 static const char *const vay_slot_names[] = {"1", "2", "3", "4", "5", "6", "7", "8", "9"};
 static const RecompRuntimeUiItem vay_items[] = {
     {"vay.state_slot", "Save states", "State slot",
@@ -409,6 +416,12 @@ static const RecompRuntimeUiItem vay_items[] = {
     {"vay.high_refresh", "Video", "High refresh rate (map screens)",
      "Map screens glide at your display's refresh rate (e.g. 240 Hz). Battles, movies and menus keep the original pictures.",
      RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL},
+    {"vay.pixel_perfect", "Video", "Pixel-perfect size",
+     "Every game pixel gets the same whole number of screen pixels (black borders where the screen is not a multiple). Fine patterns no longer crawl while the map moves; the picture can be smaller.",
+     RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL},
+    {"vay.soften", "Easy on the Eyes", "Soften busy floors",
+     "Tiny high-contrast dots on map floors (caves, sand) are softened a little so they don't twinkle when you start walking. Map backgrounds only; characters, the side panel and battles stay sharp.",
+     RECOMP_RUNTIME_UI_CHOICE, 0, 2, 1, vay_soften_names, 3, NULL},
     {"vay.dither_blend", "Easy on the Eyes", "Smooth fine patterns",
      "Fine checker patterns (fences, shading) are shown as their average colour so they don't flash while scrolling.",
      RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL},
@@ -428,6 +441,8 @@ static int *vay_setting(SegaCDPresentation *p, const RecompRuntimeUiItem *item) 
     if (!strcmp(item->key, "vay.encounters")) return &p->settings.encounters;
     if (!strcmp(item->key, "vay.battle_speed")) return &p->settings.battle_speed;
     if (!strcmp(item->key, "vay.state_slot")) return &p->settings.state_slot;
+    if (!strcmp(item->key, "vay.pixel_perfect")) return &p->settings.pixel_perfect;
+    if (!strcmp(item->key, "vay.soften")) return &p->settings.soften;
     return NULL;
 }
 static void vay_apply_switches(SegaCDPresentation *p) {
@@ -435,6 +450,9 @@ static void vay_apply_switches(SegaCDPresentation *p) {
     vay_video_set_options(p->settings.high_refresh, p->settings.dither_blend, p->settings.sprite_glide);
     vay_mods_set_calm_dash(p->settings.calm_dash);
     vay_mods_set_encounters(p->settings.encounters);
+    vay_video_set_soften(p->settings.soften);
+    /* whole-number scale for the logical-size paths (map layers and the ordinary picture) */
+    SDL_RenderSetIntegerScale(p->renderer, p->settings.pixel_perfect ? SDL_TRUE : SDL_FALSE);
 }
 static int vay_get_extra(void *context, const RecompRuntimeUiItem *item, int *value_out) {
     int *v = vay_setting((SegaCDPresentation *)context, item);
@@ -447,6 +465,7 @@ static int vay_set_extra(void *context, const RecompRuntimeUiItem *item, int val
     int *v = vay_setting(p, item);
     if (!v) return 0;
     *v = !strcmp(item->key, "vay.state_slot") ? clamp_value(value, 1, VAY_SLOTS) :
+         !strcmp(item->key, "vay.soften") ? clamp_value(value, 0, 2) :
          !strcmp(item->key, "vay.encounters") ? clamp_value(value, 0, 3) :
          !strcmp(item->key, "vay.battle_speed") ? clamp_value(value, 1, 4) : (value ? 1 : 0);
     vay_apply_switches(p);
@@ -543,6 +562,8 @@ SegaCDPresentation *segacd_presentation_create(SDL_Window *window,
     presentation->settings.calm_dash = 1;
     presentation->settings.battle_speed = 1;
     presentation->settings.state_slot = 1;
+    presentation->settings.pixel_perfect = 0;
+    presentation->settings.soften = 1;          /* Light */
     if (!presentation->settings_path) {
         free(presentation->timing);
         free(presentation);
@@ -555,6 +576,8 @@ SegaCDPresentation *segacd_presentation_create(SDL_Window *window,
     vay_env_override(&presentation->settings.calm_dash, "VAY_CALM_DASH");
     { const char *e = getenv("VAY_BATTLE_SPEED"); if (e && *e) presentation->settings.battle_speed = clamp_value(atoi(e), 1, 4); }
     { const char *e = getenv("VAY_ENCOUNTERS"); if (e && *e) presentation->settings.encounters = clamp_value(atoi(e), 0, 3); }
+    { const char *e = getenv("VAY_SOFTEN"); if (e && *e) presentation->settings.soften = clamp_value(atoi(e), 0, 2); }
+    vay_env_override(&presentation->settings.pixel_perfect, "VAY_PIXEL_PERFECT");
     vay_apply_switches(presentation);
     presentation->internal_scale=genesis_hd_scale((unsigned)presentation->settings.internal_scale);
     presentation->hd_requested=presentation->internal_scale>1||getenv("GENESIS_INTERNAL_SCALE")!=NULL;

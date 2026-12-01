@@ -16,6 +16,13 @@ void vay_video_close(void);                     /* prints the check summary */
 void vay_video_cut(void);                       /* after a save-state load: next frame is a cut */
 /* Runtime switches (main thread, between frames): build layers, dither blending, sprite glide. */
 void vay_video_set_options(int layers, int dither, int glide);
+/* Soften busy floors: 0 off, 1 light, 2 strong (map layers only, high refresh). */
+void vay_video_set_soften(int level);
+/* The game's own picture of the latest frame with "Soften busy floors" applied to
+ * its background (plane B) pixels, for pictures shown without layers: battles and
+ * the effect frames around them. Sprites and plane A stay sharp. Stride
+ * GVDP_MAX_WIDTH pixels. NULL = show the machine's picture unchanged. */
+const uint32_t *vay_video_soft_picture(unsigned width, unsigned height);
 
 /* One layer of a picture, back to front. Pixels are ARGB, alpha 0 =
  * transparent; they stay unchanged while (slot, version) is unchanged.

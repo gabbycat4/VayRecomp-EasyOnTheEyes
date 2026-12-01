@@ -147,3 +147,21 @@ with Vay-EasyOnTheEyes-0.1.0-x86_64.AppImage + .sha256 (rebuilt with the MangoHu
 git: gh auth setup-git done (push works). User plays from ~/Games/VayRECOMP (AppImage + userdata/,
 save copied from build/native/runtime/vay.brm). Next session: save states (wishlist 3, quick
 same-build snapshot first), more play coverage, later Lunar: Eternal Blue (launcher GAME block reusable).
+
+## v0.2.0 (Dec 1 2026): save states + Soften busy floors + Pixel-perfect size
+Plan: ~/Projects/VaySaveStaterecompproject.txt (decisions final: no rewind, BRAM not rolled
+back, same build only, F1 menu only). Done in 5 steps, all tested:
+- game/vay_state.c: whole SegaCDMachine copy + g_ram + bus globals + FM/PSG + CD audio pipeline
+  (engine patch patches/segacdrecomp-savestate.patch, applied by tools/vay_engine_patches.sh;
+  CMake stops if missing). host_fields() lists every host pointer/cache (zeroed in the blob,
+  live values on load); static asserts pin the engine struct sizes -> re-check after an
+  engine update. Header: SHA-256 of the executable (computed in the background at start).
+- game/vay_slots.c: states/vay_state_1..9.bin beside vay.brm (AppImage: userdata/states),
+  background write + atomic replace. F1 > Save states (presentation.c), messages in the
+  menu status line (recomp-ui internal field, pinned b9ef2f5) + window title.
+- Tests: bash tools/vay_state_test.sh (6 points, every frame + sound identical),
+  bash tools/vay_state_restart_test.sh (save, quit, fresh process, load, compare).
+- Soften busy floors (vay_video.c soften_layers + soft_picture for non-layered battle/effect
+  frames, background pixels only): Off/Light(default)/Strong. Measured on Magmal floor
+  (58% black + 1-px dots): shimmer 63%/39%. Pixel-perfect size = SDL integer scale, off.
+  User: Light is the favourite; some start-of-walk twinkle remains (eye not yet tracking).

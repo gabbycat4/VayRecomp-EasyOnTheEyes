@@ -15,6 +15,7 @@
 #include "vay_mods.h"
 #include "vay_ff.h"
 #include "vay_state.h"
+#include "vay_slots.h"
 #include "vay_limits.h"
 #include "audio.h"
 #include "engine_worker.h"
@@ -267,8 +268,10 @@ int main(int argc,char **argv)
     segacd_native_audio_attach_io(audio,&machine.coordinator.io);
     machine.audio_write=segacd_native_audio_write;machine.audio_user=audio;
     vay_state_set_audio(audio);    /* save states carry the CD audio pipeline */
+    if(!vay_slots_init(backup_path))fprintf(stderr,"[VAY-SLOTS] no folder for save states (backup path %s)\n",backup_path);
     int state_selftest=vay_state_selftest_init(headless,frame_limit);   /* VAY_STATE_SELFTEST */
-    if(state_selftest<0){segacd_native_audio_destroy(audio);segacd_machine_close(&machine);segacd_image_close(image);SDL_Quit();return 2;}
+    int slot_test=state_selftest?0:vay_slots_test_init(headless);       /* VAY_STATE_RESTART_TEST */
+    if(state_selftest<0||slot_test<0){segacd_native_audio_destroy(audio);segacd_machine_close(&machine);segacd_image_close(image);SDL_Quit();return 2;}
     audio_set_master_volume(mute?0:100);
     if(wav_path&&audio_wav_start(wav_path)!=0){fprintf(stderr,"Cannot create WAV capture\n");segacd_native_audio_destroy(audio);segacd_machine_close(&machine);segacd_image_close(image);SDL_Quit();return 2;}
     SegaCDDebugServer*debug=NULL;
@@ -323,6 +326,10 @@ int main(int argc,char **argv)
     }
     vay_mods_init();
     while(!quit&&(!frame_limit||machine.frames<frame_limit)) {
+        {   /* a finished save-state write (vay_slots.c); Step 4 shows it in the window */
+            char note[160];
+            if(vay_slots_poll(note,sizeof note))fprintf(stderr,"[VAY-SLOTS] %s\n",note);
+        }
         if(backup_writer&&!genesis_persist_poll(backup_writer)) {
             fprintf(stderr,"Backup write failed; previous save retained\n");exit_code=4;break;
         }
@@ -380,6 +387,10 @@ int main(int argc,char **argv)
                 int st=vay_state_selftest_frame(&machine);
                 if(st){exit_code=st>0?0:5;break;}
             }
+            if(slot_test) {
+                int st=vay_slots_test_frame(&machine);
+                if(st){exit_code=st>0?0:5;break;}
+            }
             if(machine.frames%60==0) {
                 if(backup_writer) {
                     if(genesis_persist_submit(backup_writer,machine.devices.backup)<0) {
@@ -428,6 +439,8 @@ int main(int argc,char **argv)
         if(!run){SDL_Delay(5);continue;}
     }
     vay_ff_audio_accumulate(0);
+    vay_slots_shutdown();          /* finish a save-state write before exit */
+    {char note[160];if(vay_slots_poll(note,sizeof note))fprintf(stderr,"[VAY-SLOTS] %s\n",note);}
     if(game_worker)genesis_worker_destroy(game_worker);
     free(shown);
     if(backup_writer) {

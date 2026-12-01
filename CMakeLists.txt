@@ -21,7 +21,7 @@ endif()
 set(SEGACD_GAME_TARGET VayRecomp)
 set(SEGACD_GAME_SOURCES
     game/standalone.c game/standalone_program.c game/vay_services.c
-    game/presentation.c game/presentation_ui.c game/vay_motion.c game/vay_video.c game/vay_mods.c game/vay_ff.c game/vay_state.c)
+    game/presentation.c game/presentation_ui.c game/vay_motion.c game/vay_video.c game/vay_mods.c game/vay_ff.c game/vay_state.c game/vay_slots.c)
 list(TRANSFORM SEGACD_GAME_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
 add_subdirectory("${SEGACD_ENGINE_ROOT}" runtime)

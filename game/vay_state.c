@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <SDL2/SDL.h>
 
 extern uint8_t g_ram[0x10000];
 extern unsigned long g_snd_frame;
@@ -116,30 +117,44 @@ static uint32_t crc32_of(const uint8_t *p, size_t n)
     return c ^ 0xFFFFFFFFu;
 }
 
-/* Hash of the running executable (once per launch, ~0.2 s for 42 MB). */
+/* Hash of the running executable (once per launch, ~0.2 s for 42 MB), on a
+ * background thread once vay_state_prepare() was called. The thread only
+ * writes s_fp/s_fp_state; they are read after SDL_WaitThread. */
+static uint8_t s_fp[32];
+static int s_fp_state;                         /* 0 = not yet, 1 = ok, -1 = failed */
+static SDL_Thread *s_fp_thread;
+static void compute_fingerprint(void)
+{
+    int state = -1;
+    FILE *f = fopen("/proc/self/exe", "rb");
+    if (f) {
+        Sha256 sha; sha_init(&sha);
+        static uint8_t chunk[1 << 16]; size_t n;
+        while ((n = fread(chunk, 1, sizeof chunk, f)) > 0) sha_update(&sha, chunk, n);
+        int ok = !ferror(f);
+        fclose(f);
+        const uint64_t sizes[] = {sizeof(SegaCDMachine), sizeof(SegaCD), sizeof(SegaCDCoordinator),
+                                  sizeof(SegaCDZ80), sizeof(GenesisBus), sizeof(GVDP),
+                                  sizeof(VayStateHeader), sizeof(VayStateGlobals)};
+        sha_update(&sha, (const uint8_t *)sizes, sizeof sizes);
+        sha_final(&sha, s_fp);
+        if (ok) state = 1;
+    }
+    if (state < 0) fprintf(stderr, "[VAY-STATE] cannot read /proc/self/exe for the build fingerprint\n");
+    s_fp_state = state;
+}
+static int fingerprint_thread(void *unused) { (void)unused; compute_fingerprint(); return 0; }
+void vay_state_prepare(void)
+{
+    if (!s_fp_state && !s_fp_thread)
+        s_fp_thread = SDL_CreateThread(fingerprint_thread, "vay-state-fp", NULL);
+}
 static int build_fingerprint(uint8_t out[32])
 {
-    static uint8_t fp[32]; static int state;   /* 0 = not yet, 1 = ok, -1 = failed */
-    if (!state) {
-        FILE *f = fopen("/proc/self/exe", "rb");
-        state = -1;
-        if (f) {
-            Sha256 sha; sha_init(&sha);
-            static uint8_t chunk[1 << 16]; size_t n;
-            while ((n = fread(chunk, 1, sizeof chunk, f)) > 0) sha_update(&sha, chunk, n);
-            int ok = !ferror(f);
-            fclose(f);
-            const uint64_t sizes[] = {sizeof(SegaCDMachine), sizeof(SegaCD), sizeof(SegaCDCoordinator),
-                                      sizeof(SegaCDZ80), sizeof(GenesisBus), sizeof(GVDP),
-                                      sizeof(VayStateHeader), sizeof(VayStateGlobals)};
-            sha_update(&sha, (const uint8_t *)sizes, sizeof sizes);
-            sha_final(&sha, fp);
-            if (ok) state = 1;
-        }
-        if (state < 0) fprintf(stderr, "[VAY-STATE] cannot read /proc/self/exe for the build fingerprint\n");
-    }
-    if (state > 0) memcpy(out, fp, 32);
-    return state > 0;
+    if (s_fp_thread) { SDL_WaitThread(s_fp_thread, NULL); s_fp_thread = NULL; }
+    if (!s_fp_state) compute_fingerprint();
+    if (s_fp_state > 0) memcpy(out, s_fp, 32);
+    return s_fp_state > 0;
 }
 
 /* FM/PSG cores save to a FILE: use memory streams. */
@@ -298,6 +313,7 @@ static const char *const k_hname[H_COUNT] = {
     "picture", "main_ram", "prg_ram", "word_ram", "vdp", "main_68k", "sub_68k", "z80",
     "cd_drive", "pcm", "gate_array", "genesis_bus", "timing", "fm", "psg", "audio_pipeline", "audio_out" };
 typedef struct { uint64_t h[H_COUNT]; } VayRec;
+_Static_assert((int)H_COUNT == (int)VAY_STATE_TEST_SECTIONS, "test section count");
 
 static uint64_t fnv(const void *data, size_t n, uint64_t h)
 {
@@ -387,6 +403,15 @@ static void record(const SegaCDMachine *m, VayRec *r)
     s_tap_hash = FNV0;
 }
 
+void vay_state_test_record(const SegaCDMachine *m, uint64_t h[VAY_STATE_TEST_SECTIONS])
+{
+    VayRec r; record(m, &r);
+    memcpy(h, r.h, sizeof r.h);
+}
+const char *vay_state_test_section(unsigned i) { return i < H_COUNT ? k_hname[i] : "?"; }
+void vay_state_test_tap_install(void) { audio_set_extra_source(audio_tap); s_tap_hash = FNV0; }
+void vay_state_test_tap_reset(void) { s_tap_hash = FNV0; }
+
 enum { ST_POINTS = 16 };
 static struct {
     int on, failed;
@@ -431,7 +456,7 @@ int vay_state_selftest_init(int headless, uint64_t frame_limit)
     st.a = (VayRec *)calloc((size_t)max_span, sizeof *st.a);
     if (!st.a) { fprintf(stderr, "[VAY-STATE] out of memory\n"); return -1; }
     st.on = 1;
-    audio_set_extra_source(audio_tap);   /* after segacd_native_audio_create bound the mixer */
+    vay_state_test_tap_install();         /* after segacd_native_audio_create bound the mixer */
     fprintf(stderr, "[VAY-STATE] self-test: %u point(s), sound checked\n", st.count);
     return 1;
 bad:

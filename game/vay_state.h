@@ -34,6 +34,18 @@ VayStateResult vay_state_restore(SegaCDMachine *m, const uint8_t *blob, size_t b
 uint64_t vay_state_frame(const uint8_t *blob, size_t bytes);
 const char *vay_state_message(VayStateResult r);
 
+/* Start the build fingerprint (SHA-256 of the executable, ~0.2 s) on a
+ * background thread so the first save/load does not wait for it. */
+void vay_state_prepare(void);
+
+/* Test helpers (vay_slots.c restart test): per-frame section hashes, and the
+ * audio output tap (hash of each frame's finished sound). */
+enum { VAY_STATE_TEST_SECTIONS = 17 };
+void vay_state_test_record(const SegaCDMachine *m, uint64_t h[VAY_STATE_TEST_SECTIONS]);
+const char *vay_state_test_section(unsigned i);
+void vay_state_test_tap_install(void);
+void vay_state_test_tap_reset(void);
+
 /* Self-test (headless): VAY_STATE_SELFTEST="X:span[,X2:span2...]".
  * At frame X: capture; record span frames; restore; replay the same scripted
  * pads; compare every frame section by section; print PASS or the differences.

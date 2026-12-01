@@ -458,6 +458,9 @@ int vay_state_selftest_frame(SegaCDMachine *m)
     uint64_t at = st.at[st.cur], span = st.span[st.cur];
     struct timespec t0;
     if (st.phase == 0) {
+        /* the sound hash covers exactly one frame: start it here, since record()
+         * (which also restarts it) only runs while a point is being recorded */
+        s_tap_hash = FNV0;
         if (m->frames != at) return 0;
         clock_gettime(CLOCK_MONOTONIC, &t0);
         VayStateResult r = vay_state_capture(m, &st.blob, &st.blob_n);

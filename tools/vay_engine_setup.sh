@@ -4,8 +4,8 @@
 #   external/z80-frontend  = github.com/mstan/smsggrecomp   @ 7d644bc
 # Everything is cloned from the local SonicCDRecomp copy (no download, hard-linked objects, same
 # commits); the remotes then point at GitHub, so a fresh clone of VayRecomp gets them from there
-# (git clone --recursive). Finally the probe patch (patches/segacdrecomp-probe.patch, needed only
-# by tools/vay_generate.py capture) is applied in the engine's working tree, not committed there.
+# (git clone --recursive). Finally the engine patches (patches/, see tools/vay_engine_patches.sh)
+# are applied in the engine's working tree, not committed there.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SRC=${SRC:-SonicCDRecomp/external}
@@ -39,6 +39,6 @@ echo "Registering submodules:"
 git submodule add https://github.com/mstan/segacdrecomp.git external/segacdrecomp
 git submodule add https://github.com/mstan/smsggrecomp.git external/z80-frontend
 git submodule absorbgitdirs
-git -C external/segacdrecomp apply ../../patches/segacdrecomp-probe.patch
+bash tools/vay_engine_patches.sh
 echo "Done. Submodules:"
 git submodule status --recursive | grep -v '^-'

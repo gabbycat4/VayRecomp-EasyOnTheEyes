@@ -18,6 +18,7 @@
 #include "audio.h"
 #include "audio/ym2612.h"
 #include "audio/sn76489.h"
+#include "audio_mix.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -85,7 +86,7 @@ static int at_boundary(const SegaCDMachine *m)
 }
 
 /* ---- envelope ------------------------------------------------------------ */
-enum { S_MACHINE, S_RAM, S_GLOBALS, S_FM, S_PSG, S_COUNT };
+enum { S_MACHINE, S_RAM, S_GLOBALS, S_FM, S_PSG, S_AUDIO, S_COUNT };
 typedef struct {
     char magic[8];            /* "VAYST01" */
     uint8_t build[32];        /* SHA-256(executable bytes + struct sizes) */
@@ -163,6 +164,8 @@ static int chip_load(int (*fn)(FILE *), const uint8_t *p, size_t n)
 }
 
 static SegaCDMachine s_scratch;    /* 1.6 MB; capture/restore run on one thread */
+static SegaCDNativeAudio *s_audio;
+void vay_state_set_audio(SegaCDNativeAudio *audio) { s_audio = audio; }
 
 VayStateResult vay_state_capture(const SegaCDMachine *m, uint8_t **blob, size_t *bytes)
 {
@@ -178,6 +181,7 @@ VayStateResult vay_state_capture(const SegaCDMachine *m, uint8_t **blob, size_t 
     h.header_bytes = sizeof h; h.sections = S_COUNT; h.frame = m->frames;
     h.size[S_MACHINE] = sizeof(SegaCDMachine); h.size[S_RAM] = sizeof g_ram;
     h.size[S_GLOBALS] = sizeof(VayStateGlobals); h.size[S_FM] = (uint32_t)fm_n; h.size[S_PSG] = (uint32_t)psg_n;
+    h.size[S_AUDIO] = s_audio ? (uint32_t)segacd_native_audio_save(s_audio, NULL, 0) : 0;
     size_t total = sizeof h;
     for (unsigned s = 0; s < S_COUNT; ++s) total += h.size[s];
     uint8_t *b = (uint8_t *)malloc(total);
@@ -194,6 +198,10 @@ VayStateResult vay_state_capture(const SegaCDMachine *m, uint8_t **blob, size_t 
     memcpy(p, fm, fm_n); p += fm_n;
     memcpy(p, psg, psg_n); p += psg_n;
     free(fm); free(psg);
+    if (h.size[S_AUDIO] && segacd_native_audio_save(s_audio, p, h.size[S_AUDIO]) != h.size[S_AUDIO]) {
+        free(b); return VAY_STATE_ERROR;
+    }
+    p += h.size[S_AUDIO];
     h.crc = crc32_of(b + sizeof h, total - sizeof h);
     memcpy(b, &h, sizeof h);
     *blob = b; *bytes = total;
@@ -235,6 +243,14 @@ VayStateResult vay_state_restore(SegaCDMachine *m, const uint8_t *blob, size_t b
     VayStateResult r = check_blob(blob, bytes, &h);
     if (r != VAY_STATE_OK) return r;
     const uint8_t *p = blob + sizeof h;
+    /* CD audio pipeline first: its load validates before changing anything. A state
+     * without one cannot continue a live pipeline (its clock would run backwards). */
+    if (s_audio) {
+        size_t off = sizeof h;
+        for (unsigned s = 0; s < S_AUDIO; ++s) off += h.size[s];
+        if (!h.size[S_AUDIO] || !segacd_native_audio_load(s_audio, blob + off, h.size[S_AUDIO]))
+            return VAY_STATE_DAMAGED;
+    }
     /* machine: saved fields + live host fields + live backup RAM */
     memcpy(&s_scratch, p, sizeof s_scratch); p += sizeof s_scratch;
     host_fields(&s_scratch, m);
@@ -255,7 +271,9 @@ VayStateResult vay_state_restore(SegaCDMachine *m, const uint8_t *blob, size_t b
     /* FM + PSG chips (checked by the CRC; a failure here means a broken build) */
     int ok = chip_load(ym2612_load_state, p, h.size[S_FM]); p += h.size[S_FM];
     ok &= chip_load(psg_load_state, p, h.size[S_PSG]); p += h.size[S_PSG];
-    /* presentation: no in-betweens across a load; audio: Step 2 replaces this stub */
+    /* host side: disc read-ahead (already correct data, but now useless), no
+     * in-betweens across a load, drop the speaker queue of the old timeline */
+    if (c->media_cancel) c->media_cancel(c->io.media_user);
     vay_video_cut();
     audio_discard_playback();
     return ok ? VAY_STATE_OK : VAY_STATE_ERROR;
@@ -275,10 +293,10 @@ const char *vay_state_message(VayStateResult r)
 
 /* ---- self-test ----------------------------------------------------------- */
 enum { H_PICTURE, H_MAIN_RAM, H_PRG_RAM, H_WORD_RAM, H_VDP, H_MAIN_68K, H_SUB_68K, H_Z80,
-       H_CD_DRIVE, H_PCM, H_GATE, H_GENBUS, H_TIMING, H_FM, H_PSG, H_COUNT };
+       H_CD_DRIVE, H_PCM, H_GATE, H_GENBUS, H_TIMING, H_FM, H_PSG, H_AUDIO_STATE, H_AUDIO_OUT, H_COUNT };
 static const char *const k_hname[H_COUNT] = {
     "picture", "main_ram", "prg_ram", "word_ram", "vdp", "main_68k", "sub_68k", "z80",
-    "cd_drive", "pcm", "gate_array", "genesis_bus", "timing", "fm", "psg" };
+    "cd_drive", "pcm", "gate_array", "genesis_bus", "timing", "fm", "psg", "audio_pipeline", "audio_out" };
 typedef struct { uint64_t h[H_COUNT]; } VayRec;
 
 static uint64_t fnv(const void *data, size_t n, uint64_t h)
@@ -288,6 +306,16 @@ static uint64_t fnv(const void *data, size_t n, uint64_t h)
     return h;
 }
 #define FNV0 14695981039346656037ull
+
+/* Audio output tap: audio_flush mixes FM+PSG into the frame, then calls the
+ * extra source (CD mixer: PCM + CD-DA). Hashing after it = the finished frame. */
+static uint64_t s_tap_hash = FNV0, s_tap_frames;
+static void audio_tap(int16_t *stereo, size_t frames, double rate)
+{
+    segacd_audio_mix_audio_extra_source(stereo, frames, rate);
+    s_tap_hash = fnv(stereo, frames * 2 * sizeof *stereo, s_tap_hash);
+    s_tap_frames += frames;
+}
 
 static uint64_t chip_hash(int (*fn)(FILE *))
 {
@@ -348,6 +376,15 @@ static void record(const SegaCDMachine *m, VayRec *r)
     r->h[H_TIMING] = fnv(&t, sizeof t, FNV0);
     r->h[H_FM] = chip_hash(ym2612_save_state);
     r->h[H_PSG] = chip_hash(psg_save_state);
+    r->h[H_AUDIO_STATE] = 0;
+    if (s_audio) {
+        size_t n = segacd_native_audio_save(s_audio, NULL, 0);
+        uint8_t *b = (uint8_t *)malloc(n);
+        if (b && segacd_native_audio_save(s_audio, b, n) == n) r->h[H_AUDIO_STATE] = fnv(b, n, FNV0);
+        free(b);
+    }
+    r->h[H_AUDIO_OUT] = s_tap_hash;      /* generated sound of this frame (before volume) */
+    s_tap_hash = FNV0;
 }
 
 enum { ST_POINTS = 16 };
@@ -394,7 +431,8 @@ int vay_state_selftest_init(int headless, uint64_t frame_limit)
     st.a = (VayRec *)calloc((size_t)max_span, sizeof *st.a);
     if (!st.a) { fprintf(stderr, "[VAY-STATE] out of memory\n"); return -1; }
     st.on = 1;
-    fprintf(stderr, "[VAY-STATE] self-test: %u point(s), audio pipeline detached (Step 1)\n", st.count);
+    audio_set_extra_source(audio_tap);   /* after segacd_native_audio_create bound the mixer */
+    fprintf(stderr, "[VAY-STATE] self-test: %u point(s), sound checked\n", st.count);
     return 1;
 bad:
     fprintf(stderr, "[VAY-STATE] VAY_STATE_SELFTEST must be X:span[,X:span...] with increasing frames\n");
@@ -478,7 +516,8 @@ int vay_state_selftest_frame(SegaCDMachine *m)
     free(st.blob); st.blob = NULL; st.blob_n = 0;
     st.phase = 0; ++st.cur;
     if (st.cur < st.count) return 0;
-    fprintf(stderr, "[VAY-STATE] self-test %s\n", st.failed ? "FAILED" : "PASSED");
+    fprintf(stderr, "[VAY-STATE] self-test %s (sound frames checked: %llu samples)\n",
+            st.failed ? "FAILED" : "PASSED", (unsigned long long)s_tap_frames);
     free(st.a); st.a = NULL; st.on = 0;
     return st.failed ? -1 : 1;
 }

@@ -9,6 +9,11 @@ set(SEGACD_ENGINE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/external/segacdrecomp"
 if(NOT EXISTS "${SEGACD_ENGINE_ROOT}/runner/cd/machine.h")
     message(FATAL_ERROR "Sega CD engine not found at ${SEGACD_ENGINE_ROOT}")
 endif()
+file(STRINGS "${SEGACD_ENGINE_ROOT}/runner/cd/audio_native.h" _vay_savestate_patch
+     REGEX "segacd_native_audio_save")
+if(NOT _vay_savestate_patch)
+    message(FATAL_ERROR "Engine patch missing: run tools/vay_engine_patches.sh (save states need it)")
+endif()
 if(SEGACD_BUILD_NATIVE_RUNNER AND NOT SEGACD_BIOS_PROBE_MODULE_DIR)
     message(FATAL_ERROR "Generate the owned-input catalogs with tools/vay_generate.py first.")
 endif()

@@ -3,12 +3,16 @@
  * RAM, gate array, CDC/CDD/disc position, PCM, timers), Main work RAM, FM + PSG.
  * Not included: backup RAM (decision 1: a load never rolls back in-game saves),
  * the BIOS (constant; never stored in a state), host pointers and caches.
- * Call capture/restore only between frames (game worker joined, no CPU busy). */
+ * Also the CD audio pipeline (deferred chip writes, the held lookahead frame,
+ * the CD mixer; engine patch patches/segacdrecomp-savestate.patch).
+ * Call capture/restore only between frames (game worker joined, no CPU busy),
+ * after segacd_native_audio_finish_frame for that frame. */
 #ifndef VAY_STATE_H
 #define VAY_STATE_H
 #include <stddef.h>
 #include <stdint.h>
 #include "machine.h"
+#include "audio_native.h"
 
 typedef enum {
     VAY_STATE_OK = 0,
@@ -19,6 +23,8 @@ typedef enum {
     VAY_STATE_ERROR        /* chip save/load or build fingerprint failed */
 } VayStateResult;
 
+/* The pipeline whose state goes with the machine (NULL = none). */
+void vay_state_set_audio(SegaCDNativeAudio *audio);
 /* *blob = malloc'd state (free() it), *bytes = its size. */
 VayStateResult vay_state_capture(const SegaCDMachine *m, uint8_t **blob, size_t *bytes);
 /* Checks header, fingerprint and CRC first: on any error nothing changes.

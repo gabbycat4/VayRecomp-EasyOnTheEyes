@@ -66,6 +66,7 @@ Linux x86_64 only. Windows: unsupported, untested.
 ```sh
 git clone --recursive https://github.com/gabbycat4/VayRecomp-EasyOnTheEyes
 cd VayRecomp-EasyOnTheEyes
+bash tools/vay_engine_patches.sh            # engine patches (save states, capture probe)
 # your BIOS as "Sega CD (U) - Model 1 v1.10 (1992).bin" and your disc as work/vay.sgcd
 # (external/segacdrecomp/tools/segacd/disc_image.py your.cue work/vay.sgcd)
 python3 tools/vay_generate.py capture    # runs the game interpreted to find its code
@@ -73,8 +74,8 @@ python3 tools/vay_generate.py generate   # native code from your own disc + BIOS
 python3 tools/vay_generate.py build
 bash tools/release/make_appimage.sh
 ```
-Apply `patches/segacdrecomp-probe.patch` in `external/segacdrecomp` first
-(`tools/vay_engine_setup.sh` does it). Note: some capture profiles currently start from a
+The engine patches in `patches/` are applied in `external/segacdrecomp`'s working tree,
+never committed there. Note: some capture profiles currently start from a
 formatted backup-RAM save with a game file in it (work/bram/, not included); a fully
 scripted capture is planned. `notes.txt` is the full development diary.
 

@@ -714,3 +714,10 @@ void vay_video_set_options(int layers, int dither, int glide)
     s_dither = dither != 0;
     s_glide = glide != 0;
 }
+
+/* A save-state load (vay_state.c): no in-betweens, glide or previous-frame memory across it. */
+void vay_video_cut(void)
+{
+    s_lay_ok = 0; s_prev_ok = 0; s_pspr_ok = 0; s_glide_ok = 0;
+    if (s_f) { s_f->complete = 0; s_f->rows = 0; }
+}

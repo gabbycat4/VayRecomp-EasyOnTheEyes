@@ -14,6 +14,7 @@
 #include "vay_video.h"
 #include "vay_mods.h"
 #include "vay_ff.h"
+#include "vay_state.h"
 #include "vay_limits.h"
 #include "audio.h"
 #include "engine_worker.h"
@@ -263,8 +264,14 @@ int main(int argc,char **argv)
     segacd_standalone_qualify_regions(&machine);
     SegaCDNativeAudio*audio=segacd_native_audio_create(1);
     if(!audio){fprintf(stderr,"Audio initialization failed\n");segacd_machine_close(&machine);segacd_image_close(image);SDL_Quit();return 2;}
-    segacd_native_audio_attach_io(audio,&machine.coordinator.io);
-    machine.audio_write=segacd_native_audio_write;machine.audio_user=audio;
+    /* Save-state self-test (Step 1): the CD audio pipeline is not attached (no rebase on a
+     * load yet = Step 2); audio is output only, the machine runs the same either way. */
+    int state_selftest=vay_state_selftest_init(headless,frame_limit);
+    if(state_selftest<0){segacd_native_audio_destroy(audio);segacd_machine_close(&machine);segacd_image_close(image);SDL_Quit();return 2;}
+    if(!state_selftest) {
+        segacd_native_audio_attach_io(audio,&machine.coordinator.io);
+        machine.audio_write=segacd_native_audio_write;machine.audio_user=audio;
+    }
     audio_set_master_volume(mute?0:100);
     if(wav_path&&audio_wav_start(wav_path)!=0){fprintf(stderr,"Cannot create WAV capture\n");segacd_native_audio_destroy(audio);segacd_machine_close(&machine);segacd_image_close(image);SDL_Quit();return 2;}
     SegaCDDebugServer*debug=NULL;
@@ -370,8 +377,13 @@ int main(int argc,char **argv)
             vay_ramlog_frame(&machine);
             vay_video_frame(&machine);
             vay_mods_frame();          /* between frames: the worker is joined */
-            SegaCDNativeAudioResult ar=segacd_native_audio_finish_frame(audio,machine.frames*896040u,(uint32_t)machine.frames,!headless);
-            if(ar!=SEGACD_NATIVE_AUDIO_OK){fprintf(stderr,"Audio stopped result=%u at frame=%llu\n",ar,(unsigned long long)machine.frames);exit_code=3;break;}
+            if(state_selftest) {       /* safe point: capture / record / restore (vay_state.c) */
+                int st=vay_state_selftest_frame(&machine);
+                if(st){exit_code=st>0?0:5;break;}
+            } else {
+                SegaCDNativeAudioResult ar=segacd_native_audio_finish_frame(audio,machine.frames*896040u,(uint32_t)machine.frames,!headless);
+                if(ar!=SEGACD_NATIVE_AUDIO_OK){fprintf(stderr,"Audio stopped result=%u at frame=%llu\n",ar,(unsigned long long)machine.frames);exit_code=3;break;}
+            }
             if(machine.frames%60==0) {
                 if(backup_writer) {
                     if(genesis_persist_submit(backup_writer,machine.devices.backup)<0) {

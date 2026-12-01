@@ -13,6 +13,7 @@
 int  vay_video_install(SegaCDMachine *m, int layers);
 void vay_video_frame(const SegaCDMachine *m);   /* call after each completed frame */
 void vay_video_close(void);                     /* prints the check summary */
+void vay_video_cut(void);                       /* after a save-state load: next frame is a cut */
 /* Runtime switches (main thread, between frames): build layers, dither blending, sprite glide. */
 void vay_video_set_options(int layers, int dither, int glide);
 

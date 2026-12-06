@@ -17,6 +17,8 @@
 #include "vay_state.h"
 #include "vay_slots.h"
 #include "vay_limits.h"
+#include "vay_pads.h"
+#include "vay_tv.h"
 #include "audio.h"
 #include "engine_worker.h"
 #include "host_wait.h"
@@ -221,6 +223,7 @@ int main(int argc,char **argv)
         return 2;
     }
     if(headless){SDL_setenv("SDL_AUDIODRIVER","dummy",1);mute=1;}
+    else vay_pads_pre_init();   /* VAY_PS3_HIDAPI=1 */
     if(SDL_Init(SDL_INIT_AUDIO|SDL_INIT_TIMER|(headless?0:SDL_INIT_VIDEO|SDL_INIT_GAMECONTROLLER))){fprintf(stderr,"SDL: %s\n",SDL_GetError());return 2;}
     char default_backup[4096],default_settings[4096];
     if(!backup_path) {
@@ -281,7 +284,7 @@ int main(int argc,char **argv)
         segacd_debug_pause(debug,start_paused);
         printf("QA control listening on 127.0.0.1:%u\n",segacd_debug_port(debug));fflush(stdout);
     }
-    SDL_Window*window=NULL;SDL_Renderer*renderer=NULL;SDL_GameController*pad=NULL;
+    SDL_Window*window=NULL;SDL_Renderer*renderer=NULL;
     SegaCDPresentation *presentation=NULL;
     if(!headless) {
         Uint32 window_flags=SDL_WINDOW_RESIZABLE|SDL_WINDOW_ALLOW_HIGHDPI;
@@ -294,7 +297,7 @@ int main(int argc,char **argv)
         if(window&&!renderer)renderer=SDL_CreateRenderer(window,-1,SDL_RENDERER_SOFTWARE);
         if(renderer)presentation=segacd_presentation_create(window,renderer,settings_path,mute);
         if(!presentation){fprintf(stderr,"Window/settings: %s\n",SDL_GetError());if(renderer)SDL_DestroyRenderer(renderer);if(window)SDL_DestroyWindow(window);segacd_debug_stop(debug);audio_wav_stop();segacd_native_audio_destroy(audio);segacd_machine_close(&machine);segacd_image_close(image);SDL_Quit();return 2;}
-        for(int i=0;i<SDL_NumJoysticks();++i)if(SDL_IsGameController(i)){pad=SDL_GameControllerOpen(i);break;}
+        vay_pads_init(settings_path);   /* all controllers; the last one pressed plays (vay_pads.c) */
     }
     /* Vay: no widescreen presentation; the original 320/256-pixel picture is shown. */
     GenesisPersistWriter *backup_writer=genesis_persist_create(backup_path,persisted,
@@ -339,8 +342,7 @@ int main(int argc,char **argv)
         SDL_Event event;
         while(SDL_PollEvent(&event)) {
             if(event.type==SDL_QUIT)quit=1;
-            else if(event.type==SDL_CONTROLLERDEVICEADDED&&!pad)pad=SDL_GameControllerOpen(event.cdevice.which);
-            else if(event.type==SDL_CONTROLLERDEVICEREMOVED&&pad&&SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad))==event.cdevice.which){SDL_GameControllerClose(pad);pad=NULL;}
+            if(!headless)vay_pads_handle_event(&event);
             if(segacd_presentation_handle_event(presentation,&event))continue;
             if(event.type==SDL_KEYDOWN&&!event.key.repeat&&event.key.keysym.scancode==SDL_SCANCODE_P){if(debug)segacd_debug_pause(debug,!segacd_debug_is_paused(debug));else paused=!paused;}
         }
@@ -377,21 +379,24 @@ int main(int argc,char **argv)
                 fprintf(stderr,"Cannot configure Vay widescreen presentation\n");exit_code=2;break;
             }
             int block_input=headless||scripted_input_only||segacd_presentation_blocks_game_input(presentation);
-            segacd_machine_pad(&machine,0,scripted_pad(machine.frames)|segacd_debug_pad(debug,0)|(block_input?0:keyboard_pad()|controller_pad(pad)));
+            segacd_machine_pad(&machine,0,scripted_pad(machine.frames)|segacd_debug_pad(debug,0)|(block_input?0:keyboard_pad()|controller_pad(vay_pads_active())));
             segacd_machine_pad(&machine,1,segacd_debug_pad(debug,1));
             M68kStepResult result;
             if(game_worker) {
                 /* Frame N runs on the worker; meanwhile the pictures of frame N-1 are shown. */
                 genesis_worker_start(game_worker,vay_frame_job,&machine);
-                int shown_ok=1;
+                int shown_ok=1,presented=0;
                 uint64_t ff_t0=SDL_GetPerformanceCounter();
                 if(have_shown&&ff_group_done) {
                     segacd_presentation_set_fast(presentation,ff_in);
                     segacd_presentation_native_jobs(presentation,0);
                     shown_ok=segacd_presentation_present(presentation,shown,(int)shown_w,(int)shown_h,
                         (int)(GVDP_MAX_WIDTH*sizeof(uint32_t)));
+                    presented=1;
                 }
+                uint64_t join_t0=SDL_GetPerformanceCounter();
                 genesis_worker_join(game_worker);
+                if(presented)vay_tv_note_join((double)(SDL_GetPerformanceCounter()-join_t0)*1000.0/(double)SDL_GetPerformanceFrequency());
                 result=vay_job_result;
                 if(ff_in&&!ff_group_done) {                 /* a frame with no picture: learn its cost */
                     uint64_t dt=SDL_GetPerformanceCounter()-ff_t0;
@@ -541,7 +546,7 @@ int main(int argc,char **argv)
         (unsigned long long)stats.event_overflows,(unsigned long long)stats.backwards_writes,
         (unsigned long long)stats.rendered_fm_frames,(unsigned long long)stats.rendered_psg_frames);
     if(window&&exit_code)SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"Vay","The game stopped. See the execution log for details.",window);
-    if(pad)SDL_GameControllerClose(pad);
+    vay_pads_shutdown();
     if(widescreen) {
         uint64_t expanded=0,original=0,rejected=0;
         segacd_widescreen_stats(widescreen,&expanded,&original,&rejected);

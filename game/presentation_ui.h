@@ -31,6 +31,9 @@ typedef struct SegaCDPresentationSettings {
     int state_slot;       /* save-state slot 1..9 */
     int pixel_perfect;    /* whole-number scale only (black borders), boolean */
     int soften;           /* soften busy floors: 0 off, 1 light, 2 strong */
+    int gentle_start;     /* v0.3.0 (from Lunar): camera eases in when a walk starts */
+    int steady_camera;    /* v0.3.0 (from Lunar): the camera base gentle start needs */
+    int screen_type;      /* v0.3.0: 0 Monitor, 1 TV 60 Hz, 2 TV 60 Hz fill (next start) */
 } SegaCDPresentationSettings;
 
 typedef struct SegaCDPresentationUICallbacks {

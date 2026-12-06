@@ -58,7 +58,8 @@ static unsigned long long s_frames, s_exact, s_changed[16], s_raster_frames;
 static unsigned long long s_w320, s_w320_exact, s_w320_raster, s_w256, s_w256_exact, s_skipped;
 
 /* ------------------------------------------------------------ layers (5.2) */
-#define VM 8                                  /* margin: dash moves 4 px per frame */
+#define VM 24                                 /* margin: dash 4 px a frame + gentle-start/steady lag up to 20 px (v0.3.0) */
+#define VCUT 8                                /* a camera jump larger than this is a cut (as before v0.3.0) */
 #define LW (VV_W + 2 * VM)
 #define LH (VV_H + 2 * VM)
 typedef struct {
@@ -128,23 +129,66 @@ static int capture_rows(const GVDP *v, int W, int H, VVRows *r)
 
 static uint32_t argb(const uint32_t *pal, unsigned i) { return pal[i & 63u] | 0xFF000000u; }
 
+/* PLANE-B HISTORY (v0.3.0, from Lunar's steady camera v2): with Gentle start / Steady camera
+ * the shown camera trails the real one by up to 20 px, so pictures show map beyond what the
+ * game shows this frame (into the border, under the side panel, past the screen edge) on the
+ * side the party came from. Those pixels were SHOWN a few frames ago: the last VHIST frames'
+ * plane-B bytes and "what each pixel showed" are kept with the plane position (P = sum of D;
+ * a world point at screen x now was at x + (P_now - P_k) in frame k), and a margin pixel takes
+ * the newest frame that showed plane B there. Replaces the one-frame "previous" lookup (that is
+ * entry 0). Cleared on every cut. Vay's walk is 1 px a frame (lag ~5-9 px): 16 frames. */
+#define VHIST 16
+typedef struct { int valid, px, py; uint8_t b[VV_H][VV_W], src[VV_H][VV_W]; } VVHist;
+static VVHist s_hist[VHIST];
+static int s_hist_new = -1;                   /* index of the newest entry */
+static int s_px, s_py;                        /* plane-B position of the frame being built */
+static void hist_clear(void) { for (int k = 0; k < VHIST; ++k) s_hist[k].valid = 0; s_hist_new = -1; s_px = s_py = 0; }
+static void hist_push(int W, int H)
+{
+    s_hist_new = (s_hist_new + 1) % VHIST;
+    VVHist *h = &s_hist[s_hist_new];
+    h->valid = 1; h->px = s_px; h->py = s_py;
+    for (int y = 0; y < H; ++y) { memcpy(h->b[y], s_rows.b[y], (size_t)W); memcpy(h->src[y], s_rows.src[y], (size_t)W); }
+}
+/* Plane-B byte at screen (x, y) of the frame being built, from the newest earlier frame that
+ * SHOWED plane B there; 1 = found. *age = 0 for the previous frame. */
+static int hist_get(int x, int y, int W, int H, unsigned *out, int *age)
+{
+    for (int i = 0; i < VHIST && s_hist_new >= 0; ++i) {
+        const VVHist *h = &s_hist[(s_hist_new - i + VHIST) % VHIST];
+        if (!h->valid) return 0;
+        int xs = x + s_px - h->px, ys = y + s_py - h->py;
+        if (xs >= 0 && xs < W && ys >= 0 && ys < H && h->src[ys][xs] == 0) { *out = h->b[ys][xs]; *age = i; return 1; }
+    }
+    return 0;
+}
+
 /* Build the six layers from the latest frame f (rows already in s_rows). */
 static void build_layers(const VVFrame *f, const uint32_t *pal, int have_prev_capture, int use_prev, int D, int Dy)
 {
+    (void)use_prev;                                      /* v0.3.0: the history covers it (empty after a cut) */
     int W = f->width, H = f->height;
+    /* Only pixels that can reach the map view (last frame's clip, +- VM) ever show: look up
+     * the history just for those (the side panel area would search all VHIST frames). */
+    int hx0 = -VM, hy0 = -VM, hx1 = W + VM, hy1 = H + VM;
+    if (s_clip[2] > 0 && s_clip[3] > 0) {
+        hx0 = s_clip[0] - VM; hy0 = s_clip[1] - VM;
+        hx1 = s_clip[0] + s_clip[2] + VM; hy1 = s_clip[1] + s_clip[3] + VM;
+    }
     for (int ly = 0; ly < LH; ++ly) {
         int y = ly - VM, yc = y < 0 ? 0 : y >= H ? H - 1 : y;
         for (int lx = 0; lx < LW; ++lx) {
             int x = lx - VM;
             uint32_t c0, c2 = 0;
-            unsigned b; int have = 0, bdrow = yc;
+            unsigned b; int have = 0, bdrow = yc, age = 0;
             int xs = x + D, ys = y + Dy;                     /* same world point at the previous camera */
             int in = x >= 0 && x < W && y >= 0 && y < H, pin = xs >= 0 && xs < W && ys >= 0 && ys < H;
             if (in && s_rows.src[y][x] == 0) { b = s_rows.b[y][x]; have = 1; }      /* shown now: exact */
-            else if (use_prev && pin && s_psrc[ys][xs] == 0) {
-                /* Not shown now (border, side panel, sprite) but shown a frame ago: the game
-                 * reloads hidden plane strips with new map, so take what was really shown. */
-                b = s_pb[ys][xs]; have = 1; bdrow = ys; ++s_l_from_prev;
+            else if (x >= hx0 && x < hx1 && y >= hy0 && y < hy1 && hist_get(x, y, W, H, &b, &age)) {
+                /* Not shown now (border, side panel, sprite, off screen) but shown in a recent
+                 * frame: the game reloads hidden plane strips with new map, so take what was
+                 * really shown (v0.3.0: up to VHIST frames back, for the trailing camera). */
+                have = 1; if (pin) bdrow = ys; ++s_l_from_prev;
             }
             else if (in) { b = s_rows.b[y][x]; have = 1; }
             else {
@@ -262,11 +306,11 @@ static void check_prev(const VVFrame *f, unsigned long long *cmp, unsigned long 
  * the real picture, the frame uses the still S0/S2 layers. VAY_SPRITE_GLIDE=0 = off. */
 #define VG 8                                   /* sprite groups */
 #define VSPR 80
-typedef struct { int x, y, w, h, entry, order; uint16_t attr; } VVSpr;
+typedef struct { int x, y, w, h, entry, order; uint16_t attr; int anch; } VVSpr;   /* anch: screen-anchored (party) */
 typedef struct { uint32_t px[VV_H * VV_W]; int x0, y0, x1, y1; } VVSLayer;
 static VVSpr    s_pspr[VSPR]; static int s_pspr_n, s_pspr_ok;
 static VVSLayer s_sg[VG][2];
-static int      s_gn, s_gdx[VG], s_gdy[VG], s_grank[VG], s_gorder[VG], s_glide_ok, s_glide = -1;
+static int      s_gn, s_gdx[VG], s_gdy[VG], s_grank[VG], s_gorder[VG], s_ganch[VG], s_glide_ok, s_glide = -1;
 static unsigned long long s_g_frames, s_g_fail, s_g_moving_spr, s_g_unmatched;
 
 static int sat_list(const GVDP *v, VVSpr *out)
@@ -277,7 +321,7 @@ static int sat_list(const GVDP *v, VVSpr *out)
     for (int k = 0; k < lim; ++k) {
         uint32_t e = base + (uint32_t)link * 8u;
         uint16_t w0 = rd16(v, e), w1 = rd16(v, e + 2), w2 = rd16(v, e + 4), w3 = rd16(v, e + 6);
-        VVSpr *sp = &out[n++];
+        VVSpr *sp = &out[n++]; sp->anch = 0;
         sp->y = (int)(w0 & 0x1FF) - 128; sp->x = (int)(w3 & 0x1FF) - 128;
         sp->w = (((w1 >> 10) & 3) + 1) * 8; sp->h = (((w1 >> 8) & 3) + 1) * 8;
         sp->attr = w2; sp->entry = link; sp->order = k;
@@ -288,22 +332,22 @@ static int sat_list(const GVDP *v, VVSpr *out)
 }
 
 /* Offset (old - new screen position) of sprite c; *matched = 0 when not found. */
-static void sprite_delta(const VVSpr *c, int D, int Dy, int *dx, int *dy, int *matched)
+static void sprite_delta(const VVSpr *c, int D, int Dy, int *dx, int *dy, int *matched, int *pidx)
 {
-    *dx = D; *dy = Dy; *matched = 0;
+    *dx = D; *dy = Dy; *matched = 0; *pidx = -1;
     if (!s_pspr_ok) return;
     for (int i = 0; i < s_pspr_n; ++i) {                 /* same SAT entry, same size */
         const VVSpr *p = &s_pspr[i];
         if (p->entry != c->entry || p->w != c->w || p->h != c->h || p->x == -128) continue;
         int ex = p->x - c->x, ey = p->y - c->y;
-        if (abs(ex - D) <= 8 && abs(ey - Dy) <= 8) { *dx = ex; *dy = ey; *matched = 1; return; }
+        if (abs(ex - D) <= 8 && abs(ey - Dy) <= 8) { *dx = ex; *dy = ey; *matched = 1; *pidx = i; return; }
     }
     int best = 1 << 30;                                  /* same tiles + palette, nearest */
     for (int i = 0; i < s_pspr_n; ++i) {
         const VVSpr *p = &s_pspr[i];
         if (p->w != c->w || p->h != c->h || (p->attr & 0x67FF) != (c->attr & 0x67FF) || p->x == -128) continue;
         int ex = p->x - c->x, ey = p->y - c->y, d = abs(ex - D) + abs(ey - Dy);
-        if (abs(ex - D) <= 8 && abs(ey - Dy) <= 8 && d < best) { best = d; *dx = ex; *dy = ey; *matched = 1; }
+        if (abs(ex - D) <= 8 && abs(ey - Dy) <= 8 && d < best) { best = d; *dx = ex; *dy = ey; *matched = 1; *pidx = i; }
     }
 }
 
@@ -320,14 +364,21 @@ static void build_sprite_groups(const VVFrame *f, const uint32_t *pal, int D, in
     int n = sat_list(v, spr), sg[VSPR];
     s_gn = 0;
     for (int i = 0; i < n; ++i) {
-        int dx = 0, dy = 0, m = 0;
-        if (spr[i].x != -128) sprite_delta(&spr[i], D, Dy, &dx, &dy, &m);
+        int dx = 0, dy = 0, m = 0, pi = -1;
+        if (spr[i].x != -128) sprite_delta(&spr[i], D, Dy, &dx, &dy, &m, &pi);
+        /* SCREEN-ANCHORED (v0.3.0, Lunar Dec 6 "party stutters only while scrolling"): a sprite
+         * that stays put on screen while the camera moves is the party (Vay: 3 sprites at the
+         * screen centre). It gets no gentle-start/steady shift, otherwise the slowly changing
+         * shift moves it 1 screen px at irregular moments. While the camera is still, the flag
+         * is carried over from the matched sprite of the previous frame. */
+        spr[i].anch = (D || Dy) ? (m && dx == 0 && dy == 0) : (m && pi >= 0 ? s_pspr[pi].anch : 0);
+        int an = spr[i].anch;
         if (spr[i].x != -128 && !m) ++s_g_unmatched;
         if (dx != D || dy != Dy) ++s_g_moving_spr;
         int g = 0;
-        for (; g < s_gn; ++g) if (s_gdx[g] == dx && s_gdy[g] == dy) break;
+        for (; g < s_gn; ++g) if (s_gdx[g] == dx && s_gdy[g] == dy && s_ganch[g] == an) break;
         if (g == s_gn) {
-            if (s_gn < VG) { s_gdx[g] = dx; s_gdy[g] = dy; s_grank[g] = INT_MAX; ++s_gn; }
+            if (s_gn < VG) { s_gdx[g] = dx; s_gdy[g] = dy; s_ganch[g] = an; s_grank[g] = INT_MAX; ++s_gn; }
             else {                                           /* too many: closest group */
                 int bd = 1 << 30; g = 0;
                 for (int k = 0; k < s_gn; ++k) { int d = abs(s_gdx[k] - dx) + abs(s_gdy[k] - dy); if (d < bd) { bd = d; g = k; } }
@@ -545,6 +596,85 @@ const uint32_t *vay_video_soft_picture(unsigned width, unsigned height)
     return s_soft_ok && width == s_soft_w && height == s_soft_h ? &s_soft[0][0] : NULL;
 }
 
+/* GENTLE START + STEADY CAMERA (v0.3.0, ported from Lunar: Eternal Blue, Dec 5-6 2026;
+ * the user tested it there on the 240 Hz monitor: "felt great", "almost resolves the flash").
+ *
+ * GENTLE START: the start-of-walk flash on busy floors (Magmal cave, the reason "Soften busy
+ * floors" exists) comes from the eye needing ~0.1-0.2 s to start following; until then the
+ * floor slides across the retina at full speed. When a walk starts from standing (camera still
+ * >= 8 frames) the SHOWN camera speeds up evenly over GS_RAMP frames (0.11 .. 1.0 px at Vay's
+ * 1 px walk) so the eye locks on while the floor is still slow. Everything in the world (map +
+ * NPCs) moves together; the party (screen-anchored sprites) stays exactly where the game put it.
+ *
+ * STEADY CAMERA (Lunar v3 rules, unchanged): the shown camera V follows the real one at the
+ * walk's own speed s (TRIANGLE-weighted mean of the last 32 frames of this walk, pauses
+ * included) and keeps a buffer of L = 5 frames of s: v = s + 0.05*(lag - s - L). Never ahead of
+ * the real camera, never backwards; a walk ends after 8 still frames; from the 2nd still frame
+ * v <= half the remaining lag (eases out at a stop); lag clamp VLAG. Lunar's game pauses its
+ * camera 1 frame every 8-50 (loading map rows) - the steady camera glides through that. VAY
+ * MEASURED (worldmap/dash video CSVs, Dec 6): the camera moves EVERY frame of a walk (1 px, dash
+ * 4 or calm 2), no pauses at all, so here the steady camera only provides the buffer gentle start
+ * ramps into (no speed overshoot after the ramp, a soft stop). Gentle start needs it.
+ *
+ * Per axis, once per game frame (d = this frame's camera move in screen px): every picture
+ * draws the map at the usual D*(1-p) offset PLUS g(p) = ge0 + gslope*p. A cut, a frame without
+ * layers or a save-state load resets it (counts as "not standing": no gentle start mid-walk).
+ * F1 > Easy on the Eyes: "Gentle start", "Steady camera"; VAY_GENTLE_START / VAY_STEADY_CAMERA. */
+typedef struct { double lag; int hist[32], nh, zeros, still, ramp; double ge0, gslope; } VVSteady;
+static VVSteady s_st[2];
+static double s_g[4];                          /* shown shift: x0, x slope, y0, y slope */
+static int s_steady = 1, s_gentle = 1;
+#define GS_RAMP 9
+/* Lag clamp: Lunar 12 px (2 px walks, buffer 10). Vay (simulated Dec 6, ~/scratch/steady_sim.py):
+ * walk 1 px -> buffer 5 px; calm dash 2 px -> up to 14 px when a walk turns into a dash; dash
+ * 4 px from standing -> 16 px from the ramp alone. With 12 the clamp cut into the ramp (1.8 ->
+ * 3.6 px jump); 20 keeps the ramp even (0.44 .. 4.0). VM = 4 + 20. */
+#define VLAG 20.0
+void vay_video_set_steady(int on) { s_steady = on != 0; }
+void vay_video_set_gentle(int on) { s_gentle = on != 0; }
+static void steady_reset(void) { memset(s_st, 0, sizeof s_st); memset(s_g, 0, sizeof s_g); }
+static int sgn_i(int x) { return (x > 0) - (x < 0); }
+static void steady_axis(VVSteady *a, int d)
+{
+    double e_prev = a->lag, e = e_prev + d;               /* real - shown, after this frame's move */
+    int any = 0;
+    for (int i = 0; i < a->nh; ++i) any |= a->hist[i] != 0;
+    int starting = d && !any && a->still >= 8 && s_gentle;  /* a walk from standing */
+    a->still = d ? 0 : a->still + 1;
+    a->zeros = d ? 0 : a->zeros + 1;
+    if (d) for (int i = 0; i < a->nh; ++i) if (a->hist[i] && sgn_i(a->hist[i]) != sgn_i(d)) { a->nh = 0; break; }   /* turned round */
+    if (a->zeros >= 8) { a->nh = 0; a->ramp = 0; }                                 /* the walk ended */
+    if (d || a->nh) {
+        if (a->nh == 32) { memmove(a->hist, a->hist + 1, 31 * sizeof(int)); a->nh = 31; }
+        a->hist[a->nh++] = d;
+    }
+    if (starting) a->ramp = 1;
+    any = 0;
+    for (int i = 0; i < a->nh; ++i) any |= a->hist[i] != 0;
+    double v;
+    if (any) {
+        double sw = 0.0, sum = 0.0;
+        for (int i = 0; i < a->nh; ++i) { int w = i + 1 < a->nh - i ? i + 1 : a->nh - i; sw += w; sum += (double)w * a->hist[i]; }
+        double sp = sum / sw, sg = sp > 0 ? 1.0 : -1.0, L = 5.0 * sp;   /* L has the walk's sign */
+        v = sp + 0.05 * (e - sp - L);
+        if (a->ramp) {                                     /* gentle start: speed cap ramps up */
+            double cap = sp * a->ramp / GS_RAMP;
+            if (sg * v > sg * cap) v = cap;
+            a->ramp = a->ramp < GS_RAMP ? a->ramp + 1 : 0;
+        }
+        double sv = sg * v, hi = sg * e;
+        if (sv > hi) sv = hi;
+        if (sv < 0.0) sv = 0.0;
+        v = sg * sv;
+        if (a->zeros >= 2 && (v > 0 ? v : -v) > (e > 0 ? e : -e) * 0.5) v = e * 0.5;   /* ease out */
+    } else v = (e < 0.6 && e > -0.6) ? e : e * 0.5;        /* standing: ease in */
+    double lag = e - v;
+    if (lag > VLAG) { v += lag - VLAG; lag = VLAG; }
+    if (lag < -VLAG) { v += lag + VLAG; lag = -VLAG; }
+    a->lag = lag;
+    a->ge0 = e_prev; a->gslope = (double)d - v;            /* extra shift at phase p: ge0 + gslope*p */
+}
+
 /* Per frame: returns the extra CSV columns. */
 static void layers_frame(const VVFrame *f, unsigned mask, char *cols, size_t n, unsigned long long frame)
 {
@@ -557,8 +687,10 @@ static void layers_frame(const VVFrame *f, unsigned mask, char *cols, size_t n, 
         int Hn = cam_H(v), Vn = cam_V(v);
         if (s_prev_ok && s_prev_w == W && s_prev_h == H) {
             D = -wrap10(Hn - s_prev_H); Dy = wrap10(Vn - s_prev_V);   /* world moved by (D,Dy) screen px */
-            if (D > VM || D < -VM || Dy > VM || Dy < -VM) { cut = 1; D = Dy = 0; }
+            if (D > VCUT || D < -VCUT || Dy > VCUT || Dy < -VCUT) { cut = 1; D = Dy = 0; }
         } else cut = 1;
+        if (cut) hist_clear();
+        else { s_px += D; s_py += Dy; }
         if (capture_rows(v, W, H, &s_rows)) {
             int have_prev = 0;
             if (D || Dy) {                                  /* scroll back to the previous camera */
@@ -574,6 +706,11 @@ static void layers_frame(const VVFrame *f, unsigned mask, char *cols, size_t n, 
                 pal[i] = i < 192 ? genesis_dac_cram_to_argb(v->cram[i % 64], (int)(i / 64)) : 0xff000000u;
             build_layers(f, pal, have_prev, !cut && s_prev_ok && (D || Dy), D, Dy);
             s_lay_D = D; s_lay_Dy = Dy;
+            if (cut || !s_steady) steady_reset();
+            else {
+                steady_axis(&s_st[0], D); steady_axis(&s_st[1], Dy);
+                s_g[0] = s_st[0].ge0; s_g[1] = s_st[0].gslope; s_g[2] = s_st[1].ge0; s_g[3] = s_st[1].gslope;
+            }
             ms = now_ms() - t0;
             d0 = check_zero(f);
             ok = d0 == 0;
@@ -593,21 +730,24 @@ static void layers_frame(const VVFrame *f, unsigned mask, char *cols, size_t n, 
                 s_glide_ok = dg == 0;
                 ++s_g_frames; s_g_fail += dg != 0;
             } else s_pspr_ok = 0;
+            if (ok) hist_push(W, H); else hist_clear();
             if (ok) blend_layers(W, H);                     /* after the checks: exact layers first */
             if (ok) soften_layers(W, H);                    /* after the fine-pattern blending */
         }
+        if (!ok) steady_reset();
         ++s_l_frames; s_l_ok += ok; s_l_check_fail += !ok; s_l_cuts += cut;
         if (ok && !cut && (D || Dy)) { ++s_l_moving; s_l_prev_px += cmp; s_l_prev_bad += bad; s_l_prev_exact += bad == 0; }
         s_l_ms_sum += ms; if (ms > s_l_ms_max) s_l_ms_max = ms;
         /* remember this frame for the next one's previous check */
         s_prev_ok = ok; s_prev_H = Hn; s_prev_V = Vn; s_prev_w = W; s_prev_h = H;
         if (ok) { memcpy(s_psrc, s_rows.src, sizeof s_psrc); memcpy(s_pb, s_rows.b, sizeof s_pb); memcpy(s_preal, f->real, sizeof s_preal); }
-        snprintf(cols, n, ",1,%d,%d,%d,%d,%llu,%llu,%llu,%.3f,%d,%d,%d,%d", ok, cut, D, Dy, d0, cmp, bad, ms,
-                 bad ? s_bb[0] : -1, bad ? s_bb[1] : -1, bad ? s_bb[2] : -1, bad ? s_bb[3] : -1);
+        snprintf(cols, n, ",1,%d,%d,%d,%d,%llu,%llu,%llu,%.3f,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f", ok, cut, D, Dy, d0, cmp, bad, ms,
+                 bad ? s_bb[0] : -1, bad ? s_bb[1] : -1, bad ? s_bb[2] : -1, bad ? s_bb[3] : -1,
+                 D - s_g[1], Dy - s_g[3], s_st[0].lag, s_st[1].lag);
         return;
     }
-    s_prev_ok = 0; s_pspr_ok = 0; s_glide_ok = 0;
-    snprintf(cols, n, ",0,0,0,0,0,0,0,0,0,-1,-1,-1,-1");
+    s_prev_ok = 0; s_pspr_ok = 0; s_glide_ok = 0; steady_reset(); hist_clear();
+    snprintf(cols, n, ",0,0,0,0,0,0,0,0,0,-1,-1,-1,-1,0,0,0,0");
 }
 
 static uint64_t fnv(const void *data, size_t n, uint64_t h)
@@ -673,7 +813,8 @@ int vay_video_install(SegaCDMachine *m, int layers)
     s_csv = fopen(path, "w");
     if (!s_csv) return 0;
     fprintf(s_csv, "frame,width,height,hmode,changed_mask,first_changed_line,diff_rows,diff_px,"
-                   "field,layers_ok,cut,cam_dx,cam_dy,zero_diff_px,prev_cmp_px,prev_bad_px,build_ms,bad_x0,bad_y0,bad_x1,bad_y1\n");
+                   "field,layers_ok,cut,cam_dx,cam_dy,zero_diff_px,prev_cmp_px,prev_bad_px,build_ms,bad_x0,bad_y0,bad_x1,bad_y1,"
+                   "shown_dx,shown_dy,lag_x,lag_y\n");
     fprintf(stderr, "[VAY-VIDEO] self-check on -> %s (mask: 1 regs, 2 vsram, 4 cram, 8 hscroll)\n", path);
     return segacd_machine_video_observer(m, observer, NULL);
 }
@@ -697,10 +838,11 @@ void vay_video_frame(const SegaCDMachine *m)
     }
     if (!s_csv && !s_layers_want) {                 /* high refresh switched off in the menu */
         s_lay_ok = 0; s_prev_ok = 0; s_pspr_ok = 0; s_glide_ok = 0; s_soft_ok = 0;
+        steady_reset(); hist_clear();
         return;
     }
     if (!s_csv) {                                   /* production: layers only */
-        char cols[192];
+        char cols[256];
         layers_frame(f, mask, cols, sizeof cols, (unsigned long long)m->frames);
         soft_picture(f);                            /* for pictures shown without layers */
         return;
@@ -719,7 +861,7 @@ void vay_video_frame(const SegaCDMachine *m)
         else for (int x = 0; x < n; ++x) d += pal[idx[x]] != f->real[y][x];
         diff_px += d; diff_rows += d != 0;
     }
-    char cols[192];
+    char cols[256];
     layers_frame(f, mask, cols, sizeof cols, (unsigned long long)m->frames);
     soft_picture(f);
     fprintf(s_csv, "%llu,%d,%d,%u,%u,%d,%u,%llu%s\n", (unsigned long long)m->frames, f->width, f->height,
@@ -767,19 +909,25 @@ static void put_layer(VayLayer *L, unsigned slot, const uint32_t *px, int w, int
     else L->clip_x = L->clip_y = L->clip_w = L->clip_h = 0;
 }
 
-static int put_sprites(VayLayer *out, int k, int pass, double q)
+/* gx, gy = gentle-start / steady-camera shift of this picture (0 when off). Non-anchored sprites
+ * move with the map (and, while shifted, are clipped to the map view like the map, so an NPC never
+ * slides over the side panel); the party (anchored) gets no shift. */
+static int put_sprites(VayLayer *out, int k, int pass, double q, double gx, double gy)
 {
+    int shifted = gx > 0.001 || gx < -0.001 || gy > 0.001 || gy < -0.001;
     if (!s_glide_ok) {                                   /* still layers */
         if (s_nonempty[pass ? 5 : 2])
-            put_layer(&out[k++], 4u + (unsigned)pass, pass ? s_S2 : s_S0, s_lay_w, s_lay_h, VV_W, 0, 0, 0);
+            put_layer(&out[k++], 4u + (unsigned)pass, pass ? s_S2 : s_S0, s_lay_w, s_lay_h, VV_W, gx, gy, 0);
         return k;
     }
     for (int i = 0; i < s_gn; ++i) {
         int g = s_gorder[i];
         const VVSLayer *L = &s_sg[g][pass];
         if (L->x1 <= L->x0) continue;
+        double ox = s_ganch[g] ? 0.0 : gx, oy = s_ganch[g] ? 0.0 : gy;
         put_layer(&out[k++], 4u + 2u * (unsigned)g + (unsigned)pass, &L->px[L->y0 * VV_W + L->x0],
-                  L->x1 - L->x0, L->y1 - L->y0, VV_W, L->x0 + s_gdx[g] * q, L->y0 + s_gdy[g] * q, 0);
+                  L->x1 - L->x0, L->y1 - L->y0, VV_W, L->x0 + s_gdx[g] * q + ox, L->y0 + s_gdy[g] * q + oy,
+                  shifted && !s_ganch[g]);
     }
     return k;
 }
@@ -791,14 +939,17 @@ int vay_video_layers(double phase, VayLayer *out, int max, int width, int height
     if (phase > 1.0) phase = 1.0;
     double q = 1.0 - phase;
     /* Map: frame N's map drawn D*(1-p) px off = the camera gliding from N-1 (p=0) to N (p=1). */
-    double mx = -VM + s_lay_D * q, my = -VM + s_lay_Dy * q;
+    /* v0.3.0: plus the gentle-start / steady-camera shift g(p) (map + NPCs; the side panel and
+     * the party stay where the game put them). */
+    double gx = s_g[0] + s_g[1] * phase, gy = s_g[2] + s_g[3] * phase;
+    double mx = -VM + s_lay_D * q + gx, my = -VM + s_lay_Dy * q + gy;
     int W = s_lay_w + 2 * VM, H = s_lay_h + 2 * VM, k = 0;
     put_layer(&out[k++], 0, s_B0, W, H, LW, mx, my, 1);
     if (s_nonempty[1]) put_layer(&out[k++], 1, s_A0, s_lay_w, s_lay_h, VV_W, 0, 0, 0);
-    k = put_sprites(out, k, 0, q);
+    k = put_sprites(out, k, 0, q, gx, gy);
     put_layer(&out[k++], 2, s_B2, W, H, LW, mx, my, 1);
     if (s_nonempty[4]) put_layer(&out[k++], 3, s_A2, s_lay_w, s_lay_h, VV_W, 0, 0, 0);
-    k = put_sprites(out, k, 1, q);
+    k = put_sprites(out, k, 1, q, gx, gy);
     return k;
 }
 
@@ -813,5 +964,6 @@ void vay_video_set_options(int layers, int dither, int glide)
 void vay_video_cut(void)
 {
     s_lay_ok = 0; s_prev_ok = 0; s_pspr_ok = 0; s_glide_ok = 0; s_soft_ok = 0;
+    steady_reset(); hist_clear();
     if (s_f) { s_f->complete = 0; s_f->rows = 0; }
 }

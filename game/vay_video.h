@@ -18,6 +18,10 @@ void vay_video_cut(void);                       /* after a save-state load: next
 void vay_video_set_options(int layers, int dither, int glide);
 /* Soften busy floors: 0 off, 1 light, 2 strong (map layers only, high refresh). */
 void vay_video_set_soften(int level);
+/* v0.3.0 (from Lunar): Steady camera on/off and Gentle start on/off (main thread, between
+ * frames; read by the builder next frame). Gentle start needs Steady camera. */
+void vay_video_set_steady(int on);
+void vay_video_set_gentle(int on);
 /* The game's own picture of the latest frame with "Soften busy floors" applied to
  * its background (plane B) pixels, for pictures shown without layers: battles and
  * the effect frames around them. Sprites and plane A stay sharp. Stride

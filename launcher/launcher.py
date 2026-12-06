@@ -24,7 +24,7 @@ import tempfile
 # ------------------------------------------------------------------ GAME (edit per game)
 GAME = {
     "title": "Vay",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "binary": "VayRecomp",                    # native runner next to this file
     "settings": "vay-settings.ini",
     "backup": "vay.brm",

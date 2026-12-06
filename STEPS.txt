@@ -1,0 +1,121 @@
+# ===== Vay v0.3.0: PS3 controller, Gentle start + Steady camera, plasma TV mode (Dec 6) =====
+# What changed (all game-side, no new engine patch; old files are in git, "git diff" shows all):
+#   game/vay_pads.c/.h (new)  - every controller opened, the one you last pressed a button on
+#                               plays; every joystick logged ("[VAY-PAD]"); PS3 pads SDL
+#                               doesn't know get a mapping; gamecontrollerdb.txt in userdata/
+#                               (or beside the game) is loaded; VAY_PS3_HIDAPI=1 = SDL's driver
+#   game/presentation.c       - PS / Home button opens + closes the F1 menu, the left stick
+#                               moves through it (d-pad, Cross = choose, Circle = back as before)
+#                             - F1 > Video > "Screen (next start)": Monitor / TV 60 Hz / TV 60 Hz, fill
+#                             - F1 > Easy on the Eyes > "Gentle start" + "Steady camera" (both on)
+#                             - TV path: one picture per game frame, VSync on, the TV is the clock,
+#                               late hand-over, no mouse pointer (menu open = pointer back)
+#   game/vay_tv.c/.h (new)    - the WotES tv_mode.h port: lock, 105% guard, 90% floor, late
+#                               hand-over, "[tv] report" at exit, VAY_TV_LOG=file.csv
+#   game/vay_video.c          - Lunar's gentle start / steady camera (party = screen-anchored,
+#                               gets no shift; side panel never moves), margins 8 -> 24 px,
+#                               16 frames of plane-B history for the trailing edge
+#   tools/vay_gentle_check.py - reads the video-check CSV: shown speed of every walk start
+#   CMakeLists.txt + launcher.py: version 0.3.0
+# Measured before writing it: Vay's camera moves EVERY frame of a walk (worldmap + dash CSVs:
+# 255 + 219 moving frames, not one 1-frame pause), so Lunar's steady camera has no pauses to
+# smooth here; it is the base Gentle start ramps into (no speed jump after the ramp, soft stop).
+# The lag limit went 12 -> 20 px because Vay's 4 px dash (Calmer dash off) cut Lunar's ramp
+# short (1.8 -> 3.6 px jump in the simulation; with 20: 0.44, 0.89 ... 4.0 evenly).
+# Monitor mode (240 Hz) is otherwise unchanged. Settings: new keys gentle_start, steady_camera,
+# screen_type in vay-settings.ini (old files: defaults on / on / Monitor).
+
+# --- A. Build (gaming PC) ---
+cd ~/Projects/VayRecomp
+git status --short
+python3 tools/vay_generate.py build 2>&1 | tail -15
+# Should end without errors (no "generate" needed: no game code changed).
+# If it stops with an error, send me the last 15 lines.
+
+# --- B. Gentle start, headless (no window, about a minute) ---
+cd ~/Projects/VayRecomp
+bash tools/vay_measure.sh worldmap
+python3 tools/vay_gentle_check.py work/measure/worldmap.video.csv
+# Send me that output. Expect: exact layers ~ like before (most field frames), several
+# "walk from standing" lines whose shown speed climbs 0.11, 0.22 ... 1.0, largest change
+# of shown speed between frames about 0.4 px or less, largest lag under 20 px.
+# Optional, makes sure the game itself didn't change (6 points, ~2 min):
+bash tools/vay_state_test.sh 2>&1 | tail -8
+
+# --- C. PS3 + PS4 controllers (gaming PC, BOTH plugged in by USB) ---
+cd ~/Projects/VayRecomp
+./build/native/runtime/VayRecomp --bios "Sega CD (U) - Model 1 v1.10 (1992).bin" --disc work/vay.sgcd 2> work/step-pads.log
+# 1. Get to the world map (Continue). Press a button on the PS3 pad: it plays. Walk.
+#    Press a button on the PS4 pad: now the PS4 pad plays, the PS3 one does nothing. Back again.
+# 2. PS button (either pad): the F1 menu opens. Move with the d-pad AND with the left stick
+#    (one step per push), Cross = choose, Circle = back. PS button again: menu closes, and
+#    the game must NOT get the button you closed it with.
+# 3. Unplug the pad that plays: the other one takes over. Plug it back in: it works again.
+# 4. Quit (close the window).
+grep "VAY-PAD" work/step-pads.log
+# Expect lines like:  [VAY-PAD] found joystick 0: "Sony PLAYSTATION(R)3 Controller" ... -> game controller
+#                     [VAY-PAD] playing: ... (pressed a button)
+# If the PS3 pad says "-> no controller mapping" and no "PS3 layout ... mapped" line follows,
+# send me the whole grep output.
+# Bluetooth instead of USB: pair it first (bluetoothctl / the desktop's Bluetooth settings),
+# then it shows up the same way.
+
+# --- D. Gentle start on the XG270 (240 Hz), by eye ---
+cd ~/Projects/VayRecomp
+./build/native/runtime/VayRecomp --bios "Sega CD (U) - Model 1 v1.10 (1992).bin" --disc work/vay.sgcd 2> work/step-gentle.log
+# F1 > Easy on the Eyes: Gentle start and Steady camera are new (both On). Things to look at:
+#  - a busy floor (Magmal cave if you have a save/state there, else a town): start/stop walking,
+#    Soften Light + Gentle start On vs Gentle start Off. Is the start-of-walk twinkle better?
+#  - your party never jumps by a pixel while the map moves (it stays put; the map eases)
+#  - the edges of the map view (left border, top/bottom, next to the side panel) when you start
+#    and stop: no wrong strips / flashing map pieces. Walk in all 4 directions.
+#  - NPCs glide with the map, never over the side panel
+#  - dash with Calmer dash On, then Off (4 px): even speed-up, no jerk
+#  - load a save state while walking, go in/out of a battle, through a door: no slide or jump
+grep "VAY-VIDEO\|VAY-PRESENT" work/step-gentle.log
+# Tell me what you saw. A/B without the menu: VAY_GENTLE_START=0 or VAY_STEADY_CAMERA=0 in front.
+
+# --- E. Commit (gaming PC) when C and D are fine ---
+cd ~/Projects/VayRecomp
+git add game/vay_pads.c game/vay_pads.h game/vay_tv.c game/vay_tv.h tools/vay_gentle_check.py
+git add -u
+git commit -m "v0.3.0 work: PS3 controller (last pressed plays, PS button menu), Gentle start + Steady camera from Lunar, plasma TV mode" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+
+# --- F. Plasma TV (third): build the AppImage on the gaming PC ---
+cd ~/Projects/VayRecomp
+bash tools/release/make_appimage.sh
+# Warpinator Vay-EasyOnTheEyes-0.3.0-x86_64.AppImage to the plasma PC, into its own folder
+# (e.g. ~/Downloads/Warpinator/Vay). First start there asks for the BIOS and the .cue: bring
+# them along too (or copy a userdata/ folder that already has disc/ + vay.brm in it).
+
+# --- G. On the PLASMA PC (i5-4570, XFCE compositor OFF, output 1024x768 @ 60 Hz) ---
+# One run, 3-5 minutes: world map walking, dash, a town, a battle, a cut-scene. Don't open
+# the menu during the run (it pauses the measurement). Fullscreen first if you like: F1 >
+# Display > Fullscreen, then close the menu and wait 2 seconds before you start walking.
+cd ~/Downloads/Warpinator/Vay
+chmod +x Vay-EasyOnTheEyes-0.3.0-x86_64.AppImage
+VAY_SCREEN=tv VAY_TV_LOG=$HOME/vay_tv1.csv ./Vay-EasyOnTheEyes-0.3.0-x86_64.AppImage
+grep "\[tv\]" userdata/logs/Vay.log
+# Look for:  [tv] Screen: TV 60 Hz - ON ...      (FIRST line to check)
+#            [tv] renderer ..., VSync on
+#            [tv] VSync lock ON ...
+#            [tv] report: ... repeated pictures (interval > 1.5 frames) 0 of NNNN   <- the number
+#            [tv] report: audio gaps (underruns) 0
+#            [tv] report: waited for the game frame ... (if "> 2 ms" is large: the i5 is too slow
+#                 for the game thread; tell me)
+# Warpinator userdata/logs/Vay.log and ~/vay_tv1.csv to ~/Projects/PlasmaTVtest/vay-dec6/
+# Also tell me how it LOOKS: walking smooth? gentle start visible at 60 Hz? sound OK?
+#
+# Then a short "fill" run (1 minute, same things):
+cd ~/Downloads/Warpinator/Vay
+VAY_SCREEN=tvfill ./Vay-EasyOnTheEyes-0.3.0-x86_64.AppImage
+grep "\[tv\]" userdata/logs/Vay.log
+#
+# And the menu way (no env words): F1 > Video > Screen (next start) = TV 60 Hz, quit, start:
+cd ~/Downloads/Warpinator/Vay
+./Vay-EasyOnTheEyes-0.3.0-x86_64.AppImage
+grep "\[tv\]" userdata/logs/Vay.log | head -3
+# Must say: [tv] Screen: TV 60 Hz - ON ...   (VAY_SCREEN, when given, wins over the menu)
+#
+# Then the README, release v0.3.0 (AppImage only, Linux) and notes come next (Step 6/7 of
+# VaySEGAPS3PLASMA.txt) - I'll write them with your plasma numbers.

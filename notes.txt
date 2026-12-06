@@ -648,3 +648,19 @@ LICENSE (Required Notice lines + unchanged PolyForm NC 1.0.0 text from SonicCDRe
 Display name "Vay: Easy on the Eyes", version 0.1.0, AppImage Vay-EasyOnTheEyes-0.1.0-x86_64.AppImage.
 Commit d8b4e9b accidentally included the AppImage (7.2 MB), its .sha256 and launcher/__pycache__ -> .gitignore extended; user amends the commit before the first push.
 MangoHud did not show in the AppImage: AppRun unset LD_PRELOAD (SonicCD isolation rule) and the launcher popped it. Fix: AppRun saves it in SEGACD_LAUNCHER_HOST_PRELOAD; launcher.py restores it for the game process only (pickers/converter stay clean).
+
+## Dec 6 2026: v0.3.0 written (PS3 pads, Gentle start + Steady camera, plasma TV mode)
+Plan: ~/Projects/VaySEGAPS3PLASMA.txt. Summary + file list: HANDOFF.txt "v0.3.0 WORK"; test steps:
+STEPS.txt. Measured before porting (work/measure/worldmap.video.csv, dash.video.csv): 255 + 219
+moving field frames, ZERO short pauses (1..7 still frames between moves), speeds 1 (walk) and 4
+(dash) - unlike Lunar (1-frame pause every 8-50). Offline simulation of Lunar's steady_axis at
+Vay speeds (shown px per frame):
+  walk 1 px from standing: 0.11 0.22 ... 0.89 0.95 .. 1.0, stop 0.94 .. 0.73 0.37 0.18 0 (max change 0.37)
+  calm dash 2 px:          0.22 .. 1.78 1.9 .. 1.98, stop .. 1.37 0.68 0.34 0 (0.68)
+  dash 4 px, clamp 12:     0.44 0.89 1.33 1.78 3.56 4.0 (clamp cuts the ramp: 1.78 jump)
+  dash 4 px, clamp 20:     0.44 .. 3.56 3.8 .. 4.0 (even)  -> VLAG 20, VM 24
+  walk -> calm dash -> walk: max change 0.28 px, lag up to 14 px (would have hit 12)
+  walk -> dash 4 -> walk: 1.94 -> 3.55 (clamp) and 2.59 -> 1.08 at the end (buffer drained):
+    still gentler than the game's own 1 -> 4 jump; only with Calmer dash Off.
+Syntax-checked every game/*.c with gcc -fsyntax-only -Wall against the engine headers (no
+warnings); not built or run yet (no CMake/SDL on the device VM).

@@ -8,6 +8,7 @@
 #include "vay_slots.h"
 #include "vay_mods.h"
 #include "vay_limits.h"
+#include "vay_tv.h"
 #include "audio.h"
 #include "frame_pacer.h"
 #include "host_wait.h"
@@ -45,6 +46,7 @@ struct SegaCDPresentation {
     int game_keys[SEGACD_GAME_KEY_COUNT];
     int16_t controller_left_x;
     int16_t controller_left_y;
+    int menu_stick_x, menu_stick_y;           /* v0.3.0: left stick moves through the menu (-1/0/1) */
     int width;
     int height;
     int force_mute;
@@ -57,6 +59,9 @@ struct SegaCDPresentation {
     /* High refresh (Phase 5): in-between pictures from field layers. */
     int high_refresh;                         /* VAY_HIGH_REFRESH=0 turns it off */
     int fast;                                 /* battle fast-forward: one picture per shown frame */
+    int tv_type;                              /* v0.3.0: this session's screen (vay_tv.c), 0 = monitor */
+    int tv_locked;                            /* the last TV picture was paced by the display */
+    int cursor_hidden;
     int hr_log;                               /* VAY_PRESENT_LOG=1 */
     int state_request, state_request_slot;    /* F1 Save/Load State, taken by standalone.c */
     Uint32 title_until;                       /* window title shows a message until then */
@@ -128,6 +133,12 @@ static void load_one_setting(char *line, SegaCDPresentationSettings *settings) {
         settings->pixel_perfect = clamp_value((int)value, 0, 1);
     else if (strcmp(line, "soften") == 0)
         settings->soften = clamp_value((int)value, 0, 2);
+    else if (strcmp(line, "gentle_start") == 0)
+        settings->gentle_start = clamp_value((int)value, 0, 1);
+    else if (strcmp(line, "steady_camera") == 0)
+        settings->steady_camera = clamp_value((int)value, 0, 1);
+    else if (strcmp(line, "screen_type") == 0)
+        settings->screen_type = clamp_value((int)value, 0, 2);
     else if (strcmp(line, "state_slot") == 0)
         settings->state_slot = clamp_value((int)value, 1, VAY_SLOTS);
 }
@@ -181,8 +192,8 @@ static int save_settings(SegaCDPresentation *presentation) {
         "fullscreen=%d\nwindow_scale=%d\nlinear_filter=%d\n"
         "audio_enabled=%d\nvolume=%d\nview_mode=%d\ninternal_scale=%d\n"
         "high_refresh=%d\ndither_blend=%d\nsprite_glide=%d\ncalm_dash=%d\nencounters=%d\nbattle_speed=%d\n"
-        "state_slot=%d\npixel_perfect=%d\nsoften=%d\n";
-    char contents[384];
+        "state_slot=%d\npixel_perfect=%d\nsoften=%d\ngentle_start=%d\nsteady_camera=%d\nscreen_type=%d\n";
+    char contents[512];
     int content_length;
     if (!presentation || !presentation->settings_path) return 0;
     content_length = snprintf(contents, sizeof(contents), format,
@@ -201,7 +212,10 @@ static int save_settings(SegaCDPresentation *presentation) {
                               presentation->settings.battle_speed,
                               presentation->settings.state_slot,
                               presentation->settings.pixel_perfect,
-                              presentation->settings.soften);
+                              presentation->settings.soften,
+                              presentation->settings.gentle_start,
+                              presentation->settings.steady_camera,
+                              presentation->settings.screen_type);
     if (content_length < 0 || (size_t)content_length >= sizeof(contents)) {
         return 0;
     }
@@ -250,7 +264,7 @@ static int apply_setting(void *context, const char *key, int value) {
         if (presentation->texture) {
 #if SDL_VERSION_ATLEAST(2, 0, 12)
             if (SDL_SetTextureScaleMode(presentation->texture,
-                value ? SDL_ScaleModeLinear : SDL_ScaleModeNearest) != 0)
+                value && !presentation->tv_type ? SDL_ScaleModeLinear : SDL_ScaleModeNearest) != 0)
                 return 0;
 #else
             SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, value ? "1" : "0");
@@ -373,6 +387,9 @@ static int map_controller_button(Uint8 button, int menu_open,
         *input = menu_open ? RECOMP_RUNTIME_UI_INPUT_BACK
                            : RECOMP_RUNTIME_UI_INPUT_TOGGLE;
         return 1;
+    case SDL_CONTROLLER_BUTTON_GUIDE:   /* v0.3.0: PS / Home button opens and closes the menu */
+        *input = RECOMP_RUNTIME_UI_INPUT_TOGGLE;
+        return 1;
     default:
         return 0;
     }
@@ -396,6 +413,7 @@ static int game_inputs_held(const SegaCDPresentation *presentation) {
 static const char *const vay_encounter_names[] = {"Normal", "Half", "Quarter", "Eighth"};
 static const char *const vay_speed_names[] = {"Normal", "2x", "3x", "4x"};
 static const char *const vay_soften_names[] = {"Off", "Light", "Strong"};
+static const char *const vay_screen_names[] = {"Monitor", "TV 60 Hz", "TV 60 Hz, fill"};
 static const char *const vay_slot_names[] = {"1", "2", "3", "4", "5", "6", "7", "8", "9"};
 static const RecompRuntimeUiItem vay_items[] = {
     {"vay.state_slot", "Save states", "State slot",
@@ -416,12 +434,21 @@ static const RecompRuntimeUiItem vay_items[] = {
     {"vay.high_refresh", "Video", "High refresh rate (map screens)",
      "Map screens glide at your display's refresh rate (e.g. 240 Hz). Battles, movies and menus keep the original pictures.",
      RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL},
+    {"vay.screen", "Video", "Screen (next start)",
+     "Monitor: high refresh rate for computer monitors (e.g. 240 Hz). TV 60 Hz: for plasma and CRT televisions - exactly one new picture on every refresh of a 60 Hz TV, sharp whole-number pixels. TV 60 Hz, fill: the same, as big as the screen allows. Applies the next time you start the game.",
+     RECOMP_RUNTIME_UI_CHOICE, 0, 2, 1, vay_screen_names, 3, NULL},
     {"vay.pixel_perfect", "Video", "Pixel-perfect size",
      "Every game pixel gets the same whole number of screen pixels (black borders where the screen is not a multiple). Fine patterns no longer crawl while the map moves; the picture can be smaller.",
      RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL},
     {"vay.soften", "Easy on the Eyes", "Soften busy floors",
      "Tiny high-contrast dots on map floors (caves, sand) are softened a little so they don't twinkle when you start walking. Map backgrounds only; characters, the side panel and battles stay sharp.",
      RECOMP_RUNTIME_UI_CHOICE, 0, 2, 1, vay_soften_names, 3, NULL},
+    {"vay.gentle_start", "Easy on the Eyes", "Gentle start",
+     "When you start walking, the map speeds up over a sixth of a second instead of jumping to full speed, so your eyes can lock on before busy floors start to slide. Your party stays where it is. Needs Steady camera.",
+     RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL},
+    {"vay.steady_camera", "Easy on the Eyes", "Steady camera",
+     "The map follows your party at an even speed and comes to a soft stop. Gentle start is built on it.",
+     RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL},
     {"vay.dither_blend", "Easy on the Eyes", "Smooth fine patterns",
      "Fine checker patterns (fences, shading) are shown as their average colour so they don't flash while scrolling.",
      RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL},
@@ -443,16 +470,24 @@ static int *vay_setting(SegaCDPresentation *p, const RecompRuntimeUiItem *item) 
     if (!strcmp(item->key, "vay.state_slot")) return &p->settings.state_slot;
     if (!strcmp(item->key, "vay.pixel_perfect")) return &p->settings.pixel_perfect;
     if (!strcmp(item->key, "vay.soften")) return &p->settings.soften;
+    if (!strcmp(item->key, "vay.gentle_start")) return &p->settings.gentle_start;
+    if (!strcmp(item->key, "vay.steady_camera")) return &p->settings.steady_camera;
+    if (!strcmp(item->key, "vay.screen")) return &p->settings.screen_type;
     return NULL;
 }
 static void vay_apply_switches(SegaCDPresentation *p) {
     p->high_refresh = p->settings.high_refresh;
-    vay_video_set_options(p->settings.high_refresh, p->settings.dither_blend, p->settings.sprite_glide);
+    /* TV mode builds the map layers whatever "High refresh rate" says: its one picture per
+     * frame is the layer picture at the game's own positions (fine patterns, soften, gentle start). */
+    vay_video_set_options(p->settings.high_refresh || p->tv_type, p->settings.dither_blend, p->settings.sprite_glide);
+    vay_video_set_steady(p->settings.steady_camera);
+    vay_video_set_gentle(p->settings.gentle_start && p->settings.steady_camera);
     vay_mods_set_calm_dash(p->settings.calm_dash);
     vay_mods_set_encounters(p->settings.encounters);
     vay_video_set_soften(p->settings.soften);
     /* whole-number scale for the logical-size paths (map layers and the ordinary picture) */
-    SDL_RenderSetIntegerScale(p->renderer, p->settings.pixel_perfect ? SDL_TRUE : SDL_FALSE);
+    int whole = p->tv_type == 1 ? 1 : p->tv_type == 2 ? 0 : p->settings.pixel_perfect;   /* TV: for the session */
+    SDL_RenderSetIntegerScale(p->renderer, whole ? SDL_TRUE : SDL_FALSE);
 }
 static int vay_get_extra(void *context, const RecompRuntimeUiItem *item, int *value_out) {
     int *v = vay_setting((SegaCDPresentation *)context, item);
@@ -466,9 +501,16 @@ static int vay_set_extra(void *context, const RecompRuntimeUiItem *item, int val
     if (!v) return 0;
     *v = !strcmp(item->key, "vay.state_slot") ? clamp_value(value, 1, VAY_SLOTS) :
          !strcmp(item->key, "vay.soften") ? clamp_value(value, 0, 2) :
+         !strcmp(item->key, "vay.screen") ? clamp_value(value, 0, 2) :
          !strcmp(item->key, "vay.encounters") ? clamp_value(value, 0, 3) :
          !strcmp(item->key, "vay.battle_speed") ? clamp_value(value, 1, 4) : (value ? 1 : 0);
     vay_apply_switches(p);
+    if (!strcmp(item->key, "vay.screen")) {
+        char note[160];
+        snprintf(note, sizeof note, "Screen: %s - applies at the next start", vay_tv_name(*v));
+        fprintf(stderr, "[tv] %s\n", note);
+        segacd_presentation_ui_set_status(p->ui, note);
+    }
     if (!save_settings(p))
         fprintf(stderr, "Could not save Vay settings to %s\n", p->settings_path ? p->settings_path : "(none)");
     return 1;
@@ -564,6 +606,9 @@ SegaCDPresentation *segacd_presentation_create(SDL_Window *window,
     presentation->settings.state_slot = 1;
     presentation->settings.pixel_perfect = 0;
     presentation->settings.soften = 1;          /* Light */
+    presentation->settings.gentle_start = 1;    /* v0.3.0: Lunar defaults (user: Light + Gentle start) */
+    presentation->settings.steady_camera = 1;
+    presentation->settings.screen_type = 0;     /* Monitor */
     if (!presentation->settings_path) {
         free(presentation->timing);
         free(presentation);
@@ -578,6 +623,21 @@ SegaCDPresentation *segacd_presentation_create(SDL_Window *window,
     { const char *e = getenv("VAY_ENCOUNTERS"); if (e && *e) presentation->settings.encounters = clamp_value(atoi(e), 0, 3); }
     { const char *e = getenv("VAY_SOFTEN"); if (e && *e) presentation->settings.soften = clamp_value(atoi(e), 0, 2); }
     vay_env_override(&presentation->settings.pixel_perfect, "VAY_PIXEL_PERFECT");
+    vay_env_override(&presentation->settings.gentle_start, "VAY_GENTLE_START");
+    vay_env_override(&presentation->settings.steady_camera, "VAY_STEADY_CAMERA");
+    /* Screen (v0.3.0): chosen once per session; VAY_SCREEN wins over the menu (not saved). */
+    presentation->tv_type = vay_tv_init(presentation->settings.screen_type);
+    if (presentation->tv_type) {
+        if (SDL_RenderSetVSync(renderer, 1) != 0)
+            fprintf(stderr, "[tv] VSync could not be switched on: %s\n", SDL_GetError());
+        SDL_RendererInfo ri;
+        if (SDL_GetRendererInfo(renderer, &ri) == 0)
+            fprintf(stderr, "[tv] renderer %s, VSync %s\n", ri.name ? ri.name : "?",
+                    (ri.flags & SDL_RENDERER_PRESENTVSYNC) ? "on" : "OFF");
+    }
+    fprintf(stderr, "[VAY-VIDEO] Gentle start %s, Steady camera %s\n",
+            presentation->settings.gentle_start && presentation->settings.steady_camera ? "on" : "off",
+            presentation->settings.steady_camera ? "on" : "off");
     vay_apply_switches(presentation);
     presentation->internal_scale=genesis_hd_scale((unsigned)presentation->settings.internal_scale);
     presentation->hd_requested=presentation->internal_scale>1||getenv("GENESIS_INTERNAL_SCALE")!=NULL;
@@ -599,7 +659,7 @@ SegaCDPresentation *segacd_presentation_create(SDL_Window *window,
                       initial_width * presentation->settings.window_scale,
                       presentation->height * presentation->settings.window_scale);
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,
-                presentation->settings.linear_filter ? "1" : "0");
+                presentation->settings.linear_filter && !presentation->tv_type ? "1" : "0");
     apply_audio(presentation);
 
     memset(&ui_config, 0, sizeof(ui_config));
@@ -648,6 +708,8 @@ void segacd_presentation_destroy(SegaCDPresentation *presentation) {
                 presentation->hr_pictures, presentation->hr_dropped, presentation->hr_late, presentation->hr_late_max_ms,
                 presentation->hr_fallback, presentation->hr_repeats, presentation->hr_steps ? presentation->hr_step_sum_ms / presentation->hr_steps : 0.0,
                 presentation->hr_step_max_ms);
+    vay_tv_report();
+    if (presentation->cursor_hidden) SDL_ShowCursor(SDL_ENABLE);
     for (int i = 0; i < VAY_LAYER_SLOTS; ++i) if (presentation->lay_tex[i]) SDL_DestroyTexture(presentation->lay_tex[i]);
     segacd_presentation_ui_destroy(presentation->ui);
     genesis_hd_gpu_destroy(presentation->hd_gpu);
@@ -731,6 +793,30 @@ int segacd_presentation_handle_event(SegaCDPresentation *presentation,
             presentation->controller_left_x = event->caxis.value;
         else if (event->caxis.axis == SDL_CONTROLLER_AXIS_LEFTY)
             presentation->controller_left_y = event->caxis.value;
+        /* v0.3.0: the left stick moves through the open menu like the d-pad
+         * (one step per push; push again for the next). */
+        if (was_open && (event->caxis.axis == SDL_CONTROLLER_AXIS_LEFTX ||
+                         event->caxis.axis == SDL_CONTROLLER_AXIS_LEFTY)) {
+            int y = event->caxis.axis == SDL_CONTROLLER_AXIS_LEFTY;
+            int *st = y ? &presentation->menu_stick_y : &presentation->menu_stick_x;
+            int v = event->caxis.value, dir = v > 20000 ? 1 : v < -20000 ? -1 : (v > -12000 && v < 12000) ? 0 : *st;
+            if (dir != *st) {
+                RecompRuntimeUiInput in;
+                if (*st) {   /* release the old direction */
+                    in = y ? (*st > 0 ? RECOMP_RUNTIME_UI_INPUT_DOWN : RECOMP_RUNTIME_UI_INPUT_UP)
+                           : (*st > 0 ? RECOMP_RUNTIME_UI_INPUT_RIGHT : RECOMP_RUNTIME_UI_INPUT_LEFT);
+                    (void)segacd_presentation_ui_handle_input(presentation->ui, in, 0, 0);
+                }
+                if (dir) {
+                    in = y ? (dir > 0 ? RECOMP_RUNTIME_UI_INPUT_DOWN : RECOMP_RUNTIME_UI_INPUT_UP)
+                           : (dir > 0 ? RECOMP_RUNTIME_UI_INPUT_RIGHT : RECOMP_RUNTIME_UI_INPUT_LEFT);
+                    (void)segacd_presentation_ui_handle_input(presentation->ui, in, 1, 0);
+                }
+                *st = dir;
+            }
+        }
+        if (!segacd_presentation_ui_is_open(presentation->ui))
+            presentation->menu_stick_x = presentation->menu_stick_y = 0;
         return segacd_presentation_is_open(presentation) ||
                segacd_presentation_blocks_game_input(presentation);
     }
@@ -746,6 +832,7 @@ void segacd_presentation_set_fast(SegaCDPresentation *presentation, int fast) {
 }
 
 uint64_t segacd_presentation_next_deadline(const SegaCDPresentation *presentation) {
+    if (presentation && presentation->tv_type && presentation->tv_locked) return 0;   /* the TV is the clock */
     return presentation && presentation->pacer.active ? presentation->pacer.next : 0;
 }
 
@@ -815,8 +902,8 @@ static int ensure_texture(SegaCDPresentation *presentation,
     SDL_SetTextureBlendMode(presentation->texture, SDL_BLENDMODE_NONE);
 #if SDL_VERSION_ATLEAST(2, 0, 12)
     SDL_SetTextureScaleMode(presentation->texture,
-        presentation->settings.linear_filter ? SDL_ScaleModeLinear
-                                             : SDL_ScaleModeNearest);
+        presentation->settings.linear_filter && !presentation->tv_type ? SDL_ScaleModeLinear
+                                                                       : SDL_ScaleModeNearest);
 #endif
     presentation->width = width;
     presentation->height = height;
@@ -929,6 +1016,42 @@ static int present_layered(SegaCDPresentation *p, int width, int height)
     return 1;
 }
 
+/* ------------------------------------------------ TV 60 Hz (v0.3.0, vay_tv.c)
+ * One picture per game frame: on map screens the layer picture at phase 1.0 (the game's own
+ * latest positions + Soften / fine patterns / Gentle start), elsewhere the game's own picture.
+ * VSync on; when the display is ~60 Hz it is the clock (no frame pacer), with the late hand-over
+ * before drawing; otherwise paced by the game clock. Menu open: the ordinary path. */
+static int present_tv(SegaCDPresentation *p, const uint32_t *pixels, int width, int height, int pitch)
+{
+    double rate = display_rate(p);
+    vay_tv_display_rate(rate);
+    int locked = vay_tv_lock_active();
+    p->tv_locked = locked;
+    if (!p->cursor_hidden) { SDL_ShowCursor(SDL_DISABLE); p->cursor_hidden = 1; }
+    if (!locked) {                        /* not a 60 Hz display (or the guard fired): game clock */
+        uint64_t deadline = frame_pacer_deadline(&p->pacer, SDL_GetPerformanceCounter());
+        genesis_host_park_until(deadline, p->frequency);
+    } else frame_pacer_reset(&p->pacer);
+    vay_tv_before_draw(locked);
+    VayLayer L[VAY_LAYER_SLOTS];
+    int layered = 0;
+    if (!p->hd_requested) {
+        int n = vay_video_layers(1.0, L, VAY_LAYER_SLOTS, width, height);
+        if (n > 0 && draw_layers(p, L, n, width, height)) layered = 1;
+    }
+    if (!layered) {
+        if (!ensure_texture(p, width, height)) return 0;
+        if (SDL_UpdateTexture(p->texture, NULL, pixels, pitch) != 0) return 0;
+        SDL_RenderSetLogicalSize(p->renderer, width, height);
+        if (SDL_RenderClear(p->renderer) != 0) return 0;
+        if (SDL_RenderCopy(p->renderer, p->texture, NULL, NULL) != 0) return 0;
+    }
+    uint64_t before = vay_tv_before_present();
+    SDL_RenderPresent(p->renderer);
+    vay_tv_after_present(locked, before, layered);
+    return 1;   /* p->width/height stay those of the ordinary texture (ensure_texture sets them) */
+}
+
 int segacd_presentation_present(SegaCDPresentation *presentation,
                                 const uint32_t *pixels, int width, int height,
                                 int source_pitch_bytes) {
@@ -951,6 +1074,12 @@ int segacd_presentation_present(SegaCDPresentation *presentation,
     const void *upload_pixels=pixels;
     int upload_pitch=source_pitch_bytes;
     int ui_open=segacd_presentation_ui_is_open(presentation->ui);
+    if(presentation->tv_type){
+        if(presentation->running&&!ui_open&&!(source_pitch_bytes&3))
+            return present_tv(presentation,pixels,width,height,source_pitch_bytes);
+        vay_tv_forget();presentation->tv_locked=0;          /* menu / pause: ordinary path, pointer shown */
+        if(presentation->cursor_hidden){SDL_ShowCursor(SDL_ENABLE);presentation->cursor_hidden=0;}
+    }
     if(presentation->high_refresh&&presentation->running&&!ui_open&&!presentation->hd_requested&&
        !presentation->settings.linear_filter&&present_layered(presentation,width,height))
         return 1;   /* width/height stay those of the ordinary texture */

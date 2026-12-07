@@ -190,3 +190,7 @@ Steps for the user: STEPS.txt (build, headless gentle check, pads, 240 Hz look, 
   present, delay, join, layered, locked). Cursor hidden while the menu is closed. Audio: the
   same DRC bridge (runner/audio.c) absorbs 59.92 -> 60.
 - Version 0.3.0 in CMakeLists.txt + launcher.py. README/release notes: after the plasma test.
+## v0.3.0 TESTED + RELEASE (Dec 7): 240 Hz with layers built on the worker (two banks): 0 dropped
+  of 27,245, late>1ms 1 (before the move: 99 dropped, 1765 late). TV 60 Hz on a 60 Hz display:
+  0 repeated of 4,718, audio gaps 0, late hand-over avg 9 ms; plasma played fine; PS3 + PS4 OK.
+  README + release/v0.3.0.md written; release = gh release create v0.3.0 (AppImage + .sha256).

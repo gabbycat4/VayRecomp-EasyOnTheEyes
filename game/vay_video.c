@@ -72,15 +72,60 @@ static uint8_t  s_psrc[VV_H][VV_W];           /* previous frame: what each pixel
 static uint8_t  s_pb[VV_H][VV_W];             /* previous frame: plane B bytes */
 static uint32_t s_preal[VV_H][VV_W];          /* previous frame's real picture */
 static int      s_prev_ok, s_prev_H, s_prev_V, s_prev_w, s_prev_h;
-static uint32_t s_B0[LH * LW], s_B2[LH * LW];
-static uint32_t s_A0[VV_H * VV_W], s_A2[VV_H * VV_W], s_S0[VV_H * VV_W], s_S2[VV_H * VV_W];
-static int      s_lay_ok, s_lay_D, s_lay_Dy;  /* latest layers valid; camera move (screen px) */
+#define VG 8                                   /* sprite groups */
+#define VSPR 80
+typedef struct { uint32_t px[VV_H * VV_W]; int x0, y0, x1, y1; } VVSLayer;
+/* TWO BANKS (v0.3.0, Lunar Dec 5 method; Lunar's missed refreshes 1,414 -> 0): everything the
+ * presenter reads. At high refresh the game's worker thread builds frame N's layers into the
+ * build bank right after the game frame (vay_video_frame) while the main thread shows frame N-1
+ * from the other bank; vay_video_publish() swaps them after the worker is joined. (Vay at 240 Hz,
+ * Dec 7: building on the main thread made 1765 of 73118 pictures > 1 ms late, 99 dropped.)
+ * Builder code below uses s_X = the build bank; the presenter API at the end of the file
+ * redefines BO to the shown bank. */
+typedef struct {
+    uint32_t B0[LH * LW], B2[LH * LW];
+    uint32_t A0[VV_H * VV_W], A2[VV_H * VV_W], S0[VV_H * VV_W], S2[VV_H * VV_W];
+    VVSLayer sg[VG][2];
+    int      gn, gdx[VG], gdy[VG], grank[VG], gorder[VG], ganch[VG], glide_ok;
+    int      lay_ok, lay_D, lay_Dy, lay_w, lay_h, clip[4], nonempty[VAY_LAYER_SLOTS];
+    uint64_t serial;                           /* version of these layers */
+    double   g[4];                             /* gentle start / steady camera shift */
+    uint32_t soft[GVDP_MAX_HEIGHT][GVDP_MAX_WIDTH];
+    unsigned soft_w, soft_h; int soft_ok;
+} VVOut;
+static VVOut s_out[2];
+static int   s_bi;                             /* build bank index; shown = s_bi ^ 1 */
+static int   s_built;                          /* vay_video_frame ran since the last publish */
+#define BO (&s_out[s_bi])
+#define s_B0 (BO->B0)
+#define s_B2 (BO->B2)
+#define s_A0 (BO->A0)
+#define s_A2 (BO->A2)
+#define s_S0 (BO->S0)
+#define s_S2 (BO->S2)
+#define s_sg (BO->sg)
+#define s_gn (BO->gn)
+#define s_gdx (BO->gdx)
+#define s_gdy (BO->gdy)
+#define s_grank (BO->grank)
+#define s_gorder (BO->gorder)
+#define s_ganch (BO->ganch)
+#define s_glide_ok (BO->glide_ok)
+#define s_lay_ok (BO->lay_ok)
+#define s_lay_D (BO->lay_D)
+#define s_lay_Dy (BO->lay_Dy)
+#define s_lay_w (BO->lay_w)
+#define s_lay_h (BO->lay_h)
+#define s_clip (BO->clip)
+#define s_nonempty (BO->nonempty)
+#define s_g (BO->g)
+#define s_soft (BO->soft)
+#define s_soft_w (BO->soft_w)
+#define s_soft_h (BO->soft_h)
+#define s_soft_ok (BO->soft_ok)
 static int      s_layers_on;                  /* build layers (high refresh) */
-static int      s_soft_ok;                    /* soft_picture() result valid (Soften busy floors) */
 static int      s_layers_want = 1;            /* menu switch: high refresh on */
-static uint64_t s_lay_serial;                 /* version of the latest layers */
-static int      s_lay_w, s_lay_h, s_clip[4];  /* latest layers' picture size; map view rectangle */
-static int      s_nonempty[VAY_LAYER_SLOTS];
+static uint64_t s_lay_serial;                 /* global counter: versions never repeat across banks */
 static GVDPRasterRow s_row;
 static unsigned long long s_l_frames, s_l_ok, s_l_check_fail, s_l_cuts, s_l_moving, s_l_prev_exact,
                           s_l_prev_px, s_l_prev_bad, s_l_edge_missing, s_l_from_prev;
@@ -304,13 +349,9 @@ static void check_prev(const VVFrame *f, unsigned long long *cmp, unsigned long 
  * (WotES rule: exact at offset 0, no holes when sprites separate). Only pixels
  * the real frame shows as sprite are drawn. If the composed layers don't equal
  * the real picture, the frame uses the still S0/S2 layers. VAY_SPRITE_GLIDE=0 = off. */
-#define VG 8                                   /* sprite groups */
-#define VSPR 80
 typedef struct { int x, y, w, h, entry, order; uint16_t attr; int anch; } VVSpr;   /* anch: screen-anchored (party) */
-typedef struct { uint32_t px[VV_H * VV_W]; int x0, y0, x1, y1; } VVSLayer;
 static VVSpr    s_pspr[VSPR]; static int s_pspr_n, s_pspr_ok;
-static VVSLayer s_sg[VG][2];
-static int      s_gn, s_gdx[VG], s_gdy[VG], s_grank[VG], s_gorder[VG], s_ganch[VG], s_glide_ok, s_glide = -1;
+static int      s_glide = -1;
 static unsigned long long s_g_frames, s_g_fail, s_g_moving_spr, s_g_unmatched;
 
 static int sat_list(const GVDP *v, VVSpr *out)
@@ -558,8 +599,6 @@ void vay_video_set_soften(int level) { s_soften = level < 0 ? 0 : level > 2 ? 2 
  * neighbour that is not background counts as the pixel itself (no bleeding of
  * sprites or text into the background). Field frames (320 px) and battles
  * (256 px + cell h-scroll); movies, title and menus stay as they are. */
-static uint32_t s_soft[GVDP_MAX_HEIGHT][GVDP_MAX_WIDTH];
-static unsigned s_soft_w, s_soft_h;
 static VVRows s_srows;
 static void soft_picture(const VVFrame *f)
 {
@@ -593,7 +632,8 @@ static void soft_picture(const VVFrame *f)
 }
 const uint32_t *vay_video_soft_picture(unsigned width, unsigned height)
 {
-    return s_soft_ok && width == s_soft_w && height == s_soft_h ? &s_soft[0][0] : NULL;
+    const VVOut *F = &s_out[s_bi ^ 1];                 /* the shown bank (after vay_video_publish) */
+    return F->soft_ok && width == F->soft_w && height == F->soft_h ? &F->soft[0][0] : NULL;
 }
 
 /* GENTLE START + STEADY CAMERA (v0.3.0, ported from Lunar: Eternal Blue, Dec 5-6 2026;
@@ -622,7 +662,6 @@ const uint32_t *vay_video_soft_picture(unsigned width, unsigned height)
  * F1 > Easy on the Eyes: "Gentle start", "Steady camera"; VAY_GENTLE_START / VAY_STEADY_CAMERA. */
 typedef struct { double lag; int hist[32], nh, zeros, still, ramp; double ge0, gslope; } VVSteady;
 static VVSteady s_st[2];
-static double s_g[4];                          /* shown shift: x0, x slope, y0, y slope */
 static int s_steady = 1, s_gentle = 1;
 #define GS_RAMP 9
 /* Lag clamp: Lunar 12 px (2 px walks, buffer 10). Vay (simulated Dec 6, ~/scratch/steady_sim.py):
@@ -632,7 +671,7 @@ static int s_steady = 1, s_gentle = 1;
 #define VLAG 20.0
 void vay_video_set_steady(int on) { s_steady = on != 0; }
 void vay_video_set_gentle(int on) { s_gentle = on != 0; }
-static void steady_reset(void) { memset(s_st, 0, sizeof s_st); memset(s_g, 0, sizeof s_g); }
+static void steady_reset(void) { memset(s_st, 0, sizeof s_st); memset(BO->g, 0, sizeof BO->g); }
 static int sgn_i(int x) { return (x > 0) - (x < 0); }
 static void steady_axis(VVSteady *a, int d)
 {
@@ -714,7 +753,7 @@ static void layers_frame(const VVFrame *f, unsigned mask, char *cols, size_t n, 
             ms = now_ms() - t0;
             d0 = check_zero(f);
             ok = d0 == 0;
-            s_lay_ok = ok; ++s_lay_serial; s_lay_w = W; s_lay_h = H;
+            s_lay_ok = ok; ++s_lay_serial; BO->serial = s_lay_serial; s_lay_w = W; s_lay_h = H;
             s_bb[0] = s_bb[1] = s_bb[2] = s_bb[3] = -1;
             if (ok && !cut && s_prev_ok && s_csv) check_prev(f, &cmp, &bad, frame);   /* check mode only */
             s_glide_ok = 0;
@@ -823,6 +862,7 @@ void vay_video_frame(const SegaCDMachine *m)
 {
     VVFrame *f = s_f;
     if (!f) return;
+    s_built = 1;
     if (!f->complete || f->bad || f->rows != f->height || f->height > VV_H) { ++s_skipped; f->complete = 0; s_lay_ok = 0; s_prev_ok = 0; s_pspr_ok = 0; s_glide_ok = 0; s_soft_ok = 0; return; }
     f->complete = 0;
     const GVDP *v = &f->vdp;
@@ -898,12 +938,23 @@ void vay_video_close(void)
     free(s_f); s_f = NULL;
 }
 
+
+/* Main thread, after the worker is joined (or right after a main-thread build): the bank just
+ * built becomes the shown one. */
+void vay_video_publish(void)
+{
+    if (!s_built) { s_out[s_bi].lay_ok = 0; s_out[s_bi].soft_ok = 0; s_out[s_bi].glide_ok = 0; }   /* nothing new */
+    s_bi ^= 1; s_built = 0;
+}
+#undef BO
+#define BO (&s_out[s_bi ^ 1])                         /* from here on: the SHOWN bank */
+
 /* ---------------------------------------------------- presenter API (5.3) */
 static void put_layer(VayLayer *L, unsigned slot, const uint32_t *px, int w, int h, int stride,
                       double x, double y, int clip)
 {
     L->pixels = px; L->width = w; L->height = h; L->stride = stride;
-    L->slot = slot; L->version = s_lay_serial * 32u + slot;
+    L->slot = slot; L->version = BO->serial * 32u + slot;
     L->x = (float)x; L->y = (float)y;
     if (clip) { L->clip_x = s_clip[0]; L->clip_y = s_clip[1]; L->clip_w = s_clip[2]; L->clip_h = s_clip[3]; }
     else L->clip_x = L->clip_y = L->clip_w = L->clip_h = 0;
@@ -963,7 +1014,7 @@ void vay_video_set_options(int layers, int dither, int glide)
 /* A save-state load (vay_state.c): no in-betweens, glide or previous-frame memory across it. */
 void vay_video_cut(void)
 {
-    s_lay_ok = 0; s_prev_ok = 0; s_pspr_ok = 0; s_glide_ok = 0; s_soft_ok = 0;
-    steady_reset(); hist_clear();
+    s_prev_ok = 0; s_pspr_ok = 0; memset(s_st, 0, sizeof s_st); hist_clear();
+    for (int b = 0; b < 2; ++b) { s_out[b].lay_ok = 0; s_out[b].glide_ok = 0; s_out[b].soft_ok = 0; memset(s_out[b].g, 0, sizeof s_out[b].g); }
     if (s_f) { s_f->complete = 0; s_f->rows = 0; }
 }

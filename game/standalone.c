@@ -34,7 +34,16 @@
  * thread shows the previous frame's pictures (240 Hz needs ~16 ms of
  * presentation per frame; the game step takes ~8-9 ms). */
 static M68kStepResult vay_job_result;
-static void vay_frame_job(void *machine) { vay_job_result = segacd_machine_run_frame((SegaCDMachine *)machine); }
+/* v0.3.0: at high refresh on a monitor the map layers are built on the worker too, right after
+ * the frame (two banks, vay_video_publish after the join): the main thread only shows pictures
+ * (Dec 7, 240 Hz: building on the main thread made 2.4% of pictures > 1 ms late). TV mode keeps
+ * building on the main thread, which waits most of each frame anyway (late hand-over), so the
+ * slower i5's worker gets no extra work. VAY_BUILD_ON_WORKER=0/1 overrides (A/B tests). */
+static int vay_build_on_worker;
+static void vay_frame_job(void *machine) {
+    vay_job_result = segacd_machine_run_frame((SegaCDMachine *)machine);
+    if (vay_build_on_worker && vay_job_result == M68K_STEP_OK) vay_video_frame((SegaCDMachine *)machine);
+}
 
 extern const SegaCDNativeProgram *segacd_standalone_program(void);
 extern void segacd_standalone_qualify_regions(SegaCDMachine *);
@@ -327,6 +336,12 @@ int main(int argc,char **argv)
         if(!shown){genesis_worker_destroy(game_worker);game_worker=NULL;}
         else fprintf(stderr,"[VAY-PRESENT] game frames run on a worker thread\n");
     }
+    if(game_worker) {
+        const char *bw=getenv("VAY_BUILD_ON_WORKER");
+        vay_build_on_worker=bw&&*bw?*bw!='0':!vay_tv_type();
+        fprintf(stderr,"[VAY-PRESENT] map layers built on the %s thread%s\n",vay_build_on_worker?"worker":"main",
+            bw&&*bw?" (VAY_BUILD_ON_WORKER)":"");
+    }
     vay_mods_init();
     while(!quit&&(!frame_limit||machine.frames<frame_limit)) {
         {   /* a finished save-state write (vay_slots.c): "State N saved" / "Could not save" */
@@ -407,7 +422,8 @@ int main(int argc,char **argv)
             if(result!=M68K_STEP_OK){fprintf(stderr,"Native execution stopped result=%u cpu=%u main=%06X sub=%06X Z80=%04X miss=%04X at Subclock=%llu\n",result,machine.coordinator.last_cpu,machine.coordinator.cpu[0].state.regs.PC,machine.coordinator.cpu[1].state.regs.PC,machine.z80.state.pc,machine.z80.miss_pc,(unsigned long long)machine.coordinator.device_time);exit_code=3;break;}
             vay_motion_frame(&machine);
             vay_ramlog_frame(&machine);
-            vay_video_frame(&machine);
+            if(!(game_worker&&vay_build_on_worker))vay_video_frame(&machine);   /* else done on the worker */
+            vay_video_publish();
             vay_mods_frame();          /* between frames: the worker is joined */
             SegaCDNativeAudioResult ar=segacd_native_audio_finish_frame(audio,machine.frames*896040u,(uint32_t)machine.frames,!headless);
             if(ar!=SEGACD_NATIVE_AUDIO_OK){fprintf(stderr,"Audio stopped result=%u at frame=%llu\n",ar,(unsigned long long)machine.frames);exit_code=3;break;}

@@ -14,6 +14,10 @@ int  vay_video_install(SegaCDMachine *m, int layers);
 void vay_video_frame(const SegaCDMachine *m);   /* call after each completed frame */
 void vay_video_close(void);                     /* prints the check summary */
 void vay_video_cut(void);                       /* after a save-state load: next frame is a cut */
+/* v0.3.0: two banks. vay_video_frame() may run on the game's worker thread right after the
+ * frame (it builds into the hidden bank); the main thread calls vay_video_publish() after
+ * joining the worker (or after its own vay_video_frame), which makes that bank the shown one. */
+void vay_video_publish(void);
 /* Runtime switches (main thread, between frames): build layers, dither blending, sprite glide. */
 void vay_video_set_options(int layers, int dither, int glide);
 /* Soften busy floors: 0 off, 1 light, 2 strong (map layers only, high refresh). */
